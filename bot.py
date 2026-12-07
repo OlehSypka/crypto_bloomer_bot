@@ -709,6 +709,10 @@ def asia_session_change():
     return out
 
 
+SEP = "━━━━━━━━━━━━━━━"
+NUMS = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟"]
+
+
 def build_message(asia=False):
     now = datetime.now(TZ)
     if asia:
@@ -751,14 +755,17 @@ def build_message(asia=False):
                 if ind["gap30"] is not None:
                     trend = (" | выше средней за 30д" if ind["gap30"] >= 0 else " | ниже средней за 30д") \
                             + f" ({fmt_pct(ind['gap30'])})"
-                lines.append(
-                    f"{label}: {fmt_usd(c['current_price'])} | 24ч {fmt_pct(c.get('price_change_percentage_24h_in_currency'))}"
-                    f" | 7д {fmt_pct(c.get('price_change_percentage_7d_in_currency'))} | кап. {fmt_usd(c.get('market_cap'))}"
-                    f"\n   {rsi_note(ind['rsi'])}{trend}"
-                    + (f"\n   {bl}" if (bl := bybit_line(label)) else "")
-                )
-        parts.append("\n".join(lines))
-        market_lines += lines
+                block = [
+                    f"🪙 {label} — {c.get('name', label)}",
+                    f"📈 Цена {fmt_usd(c['current_price'])} · 24ч {fmt_pct(c.get('price_change_percentage_24h_in_currency'))}"
+                    f" · 7д {fmt_pct(c.get('price_change_percentage_7d_in_currency'))}",
+                    f"📊 {rsi_note(ind['rsi'])}{trend.replace(' | ', ' · ')} · кап. {fmt_usd(c.get('market_cap'))}",
+                ]
+                if (bl := bybit_line(label)):
+                    block.append(f"🏦 {bl}")
+                lines.append("\n".join(block))
+        parts.append(SEP + "\n" + f"\n\n{SEP}\n".join(lines))
+        market_lines += [l.replace("\n", " ") for l in lines]
 
         # Лидеры роста среди топ-250 по капитализации (отсекаем совсем мелкие монеты,
         # где «рост» часто бывает накачкой без ликвидности)
@@ -808,16 +815,22 @@ def build_message(asia=False):
                     extra.append(f"   {bl}")
                 for a in mentioned_in(sym, listings):
                     extra.append(f"   📢 Bybit ({a['kind']}): {a['title']}")
-                g.append(
-                    f"• {c['symbol'].upper()} ({c['name']}): " + " · ".join(details)
-                    + f"\n   {marks} → {score} из 5, {heat_label(score)}"
-                    + (f"\n{momentum_note(c, trending)}" if momentum_note(c, trending) else "")
-                    + "".join("\n" + e for e in extra)
-                )
-            g.append("Перегрев значит, что риск отката выше обычного, но не говорит, когда и будет ли он. "
-                     "Перегретая монета может ещё вырасти, прежде чем развернуться.")
-            parts.append("\n\n".join(g))
-            market_lines += [line.split("\n")[0] for line in g[1:-1]]
+                num = NUMS[len(g) - 1] if len(g) - 1 < len(NUMS) else f"{len(g)}."
+                block = [
+                    f"{num} {sym} ({c['name']}) — {score} из 5, {heat_label(score)}",
+                    f"📈 Цена {fmt_usd(c['current_price'])} · " + details[0].replace(",", " ·"),
+                    "📊 " + " · ".join(details[1:-1] + [f"кап. {fmt_usd(cap)}"]),
+                    f"🌡 {marks}",
+                ]
+                if (mn := momentum_note(c, trending)):
+                    block.append("⚡ " + mn.strip())
+                block += [("🏦 " + e.strip()) if "Bybit:" in e and "📢" not in e else e.strip() for e in extra]
+                g.append("\n".join(block))
+            body = f"\n\n{SEP}\n".join(g[1:])
+            parts.append(f"{g[0]}\n\n{SEP}\n{body}\n{SEP}\n\n"
+                         "Перегрев значит, что риск отката выше обычного, но не говорит, когда и будет ли он. "
+                         "Перегретая монета может ещё вырасти, прежде чем развернуться.")
+            market_lines += [b.split("\n")[0] for b in g[1:]]
         else:
             parts.append(title + "\nСегодня таких монет нет.")
     except Exception as e:

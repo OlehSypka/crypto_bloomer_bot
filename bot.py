@@ -161,7 +161,7 @@ def news_last_24h(max_per_feed=12):
     items = []
     for source, url in NEWS_FEEDS:
         try:
-            root = ElementTree.fromstring(http_get(url))
+            root = ElementTree.fromstring(http_get(url, retries=0))
         except Exception as e:  # один источник не должен ронять всю сводку
             print(f"[news] {source}: {e}", file=sys.stderr)
             continue

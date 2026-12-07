@@ -877,10 +877,159 @@ def log_new_chats():
         print(f"[telegram] getUpdates: {e}", file=sys.stderr)
 
 
+# ---------- подписчики: заявки, одобрение владельцем, догоняющие сводки ----------
+# Список получателей хранится в закреплённом сообщении в чате владельца (не пропадает),
+# владелец — первый id в TELEGRAM_CHAT_ID. Команды владельца: /add ID, /remove ID, /list.
+
+LIST_HEADER = "📋 Получатели бота"
+
+
+def owner_id():
+    ids = chat_ids()
+    return ids[0] if ids else None
+
+
+def read_subscribers():
+    """{id: имя} из закреплённого сообщения в чате владельца."""
+    own = owner_id()
+    if not own:
+        return {}
+    try:
+        pinned = tg("getChat", {"chat_id": own}).get("result", {}).get("pinned_message") or {}
+        text = pinned.get("text", "")
+        if not text.startswith(LIST_HEADER):
+            return {}
+        return {m.group(1): m.group(2).strip() for m in re.finditer(r"^• (-?\d+) — (.*)$", text, re.M)}
+    except Exception as e:
+        print(f"[subs] чтение списка: {e}", file=sys.stderr)
+        return {}
+
+
+def write_subscribers(subs):
+    own = owner_id()
+    body = "\n".join(f"• {cid} — {name}" for cid, name in subs.items()) or "• пока никого"
+    text = (f"{LIST_HEADER} (это сообщение — список, не открепляйте):\n{body}\n\n"
+            "Команды: /add ID — добавить, /remove ID — убрать, /list — показать список")
+    r = tg("sendMessage", {"chat_id": own, "text": text, "disable_notification": True})
+    tg("pinChatMessage", {"chat_id": own, "message_id": r["result"]["message_id"], "disable_notification": True})
+
+
+def save_last_summary(kind, text):
+    store = storage()
+    if store is not None:
+        try:
+            store.set(f"last:{kind}", text, ex=24 * 3600)
+        except Exception as e:
+            print(f"[subs] сохранение сводки: {e}", file=sys.stderr)
+
+
+def send_catch_up(cid):
+    """Новому получателю — последние сводки каждого времени за сутки (9:00, 15:00, 18:00)."""
+    store = storage()
+    if store is None:
+        return 0
+    n = 0
+    for kind in ("asia", "h15", "h18") + tuple(f"h{h}" for h in range(24) if h not in (15, 18)):
+        try:
+            text = store.get(f"last:{kind}")
+        except Exception:
+            text = None
+        if text:
+            send("⏪ Последняя сводка (пришла до того, как вас добавили):\n\n" + text.decode(), [cid])
+            n += 1
+    return n
+
+
+def chat_name(chat):
+    name = " ".join(x for x in (chat.get("first_name"), chat.get("last_name")) if x) or "без имени"
+    return name + (f" @{chat['username']}" if chat.get("username") else "")
+
+
+def process_updates():
+    """Разбирает сообщения боту: заявки новых людей и команды владельца. Telegram сам помнит, что уже прочитано."""
+    own = owner_id()
+    if not own:
+        return
+    try:
+        updates = tg("getUpdates", {"limit": 100, "timeout": 0}).get("result", [])
+    except Exception as e:
+        print(f"[subs] getUpdates: {e}", file=sys.stderr)
+        return
+    if not updates:
+        return
+    subs = read_subscribers()
+    changed, welcome = False, []
+    for u in updates:
+        msg = u.get("message") or u.get("edited_message")
+        if not msg or "text" not in msg:
+            continue
+        chat, text = msg["chat"], msg["text"].strip()
+        cid = str(chat["id"])
+        if cid == own:
+            m = re.match(r"^/(add|remove|list)(?:@\w+)?\s*(-?\d+)?", text)
+            if not m:
+                continue
+            cmd, target = m.group(1), m.group(2)
+            if cmd == "add" and target:
+                if target not in subs:
+                    subs[target] = pending_name(target)
+                    changed = True
+                    welcome.append(target)
+            elif cmd == "remove" and target and target in subs:
+                subs.pop(target)
+                changed = True
+                send("Вы больше не получаете сообщения этого бота.", [target])
+            elif cmd == "list":
+                changed = True  # просто переотправим список
+        elif text.startswith("/stop"):
+            if subs.pop(cid, None) is not None:
+                changed = True
+            send("Вы отписались. Чтобы вернуться, напишите /start.", [cid])
+        elif cid not in subs and cid not in chat_ids():
+            name = chat_name(chat)
+            remember_pending(cid, name)
+            send(f"🙋 {name} хочет получать сводки и тревоги бота.\nДобавить: /add {cid}", [own])
+            send("Заявка отправлена владельцу бота. Как только он её одобрит, начнут приходить сводки "
+                 "(бот проверяет заявки раз в 15 минут).", [cid])
+    # отмечаем все сообщения как прочитанные, чтобы не разбирать их повторно
+    tg("getUpdates", {"offset": updates[-1]["update_id"] + 1, "limit": 1, "timeout": 0})
+    if changed:
+        write_subscribers(subs)
+    for cid in welcome:
+        send("✅ Вас добавили! Сводки приходят в 9:00 (по будням), 15:00 и 18:00 по Берлину, "
+             "тревоги — в любое время. Отписаться: /stop", [cid])
+        n = send_catch_up(cid)
+        if n == 0:  # сохранённых сводок нет — собираем свежую прямо сейчас
+            try:
+                send("📊 Актуальная сводка на сейчас:\n\n" + build_message(), [cid])
+                n = 1
+            except Exception as e:
+                print(f"[subs] свежая сводка: {e}", file=sys.stderr)
+        send(f"Добавлен {subs.get(cid, cid)}" + (f", отправил ему последних сводок: {n}." if n else "."), [own])
+
+
+def remember_pending(cid, name):
+    store = storage()
+    if store is not None:
+        try:
+            store.set(f"pending:{cid}", name, ex=7 * 24 * 3600)
+        except Exception:
+            pass
+
+
+def pending_name(cid):
+    store = storage()
+    try:
+        v = store.get(f"pending:{cid}") if store is not None else None
+        return v.decode() if v else "добавлен вручную"
+    except Exception:
+        return "добавлен вручную"
+
+
 def resolve_chat_ids():
     ids = chat_ids()
     if ids:
-        return ids
+        return ids + [c for c in read_subscribers() if c not in ids]
     upd = tg("getUpdates", {"limit": 100}).get("result", [])
     for u in reversed(upd):
         msg = u.get("message") or u.get("edited_message")
@@ -890,8 +1039,8 @@ def resolve_chat_ids():
     sys.exit("Не знаю, куда отправлять: напишите боту любое сообщение или задайте TELEGRAM_CHAT_ID.")
 
 
-def send(text):
-    targets = resolve_chat_ids()
+def send(text, targets=None):
+    targets = targets or resolve_chat_ids()
     # Ограничение Telegram — 4096 символов на сообщение
     chunks, buf = [], ""
     for block in text.split("\n\n"):
@@ -940,7 +1089,7 @@ if __name__ == "__main__":
     if not os.getenv("TELEGRAM_BOT_TOKEN", "").strip():
         sys.exit("Не задан TELEGRAM_BOT_TOKEN: добавьте токен бота в Render → Environment.")
 
-    log_new_chats()
+    process_updates()
 
     if os.getenv("ALERTS", "1") != "0":
         try:
@@ -962,6 +1111,7 @@ if __name__ == "__main__":
                 import time
                 time.sleep(max(0, min((60 - now.minute) * 60 - now.second, 600)))
             send(msg)
+            save_last_summary("asia" if kind == "asia" else f"h{(datetime.now(TZ) + timedelta(minutes=3)).hour}", msg)
             print("Сводка отправлена." if kind == "regular" else "Сводка после азиатской сессии отправлена.")
     else:
         print(f"Сейчас {datetime.now(TZ):%H:%M} по {TZ.key} — не время сводки.")

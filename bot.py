@@ -987,6 +987,11 @@ def process_updates():
             send("Вы отписались. Чтобы вернуться, напишите /start.", [cid])
         elif cid not in subs and cid not in chat_ids():
             name = chat_name(chat)
+            if os.getenv("AUTO_APPROVE", "1") != "0":  # добавляем сразу, владелец может убрать
+                subs[cid] = name
+                changed = True
+                welcome.append(cid)
+                continue
             remember_pending(cid, name)
             send(f"🙋 {name} хочет получать сводки и тревоги бота.\nДобавить: /add {cid}", [own])
             send("Заявка отправлена владельцу бота. Как только он её одобрит, начнут приходить сводки "
@@ -1005,7 +1010,8 @@ def process_updates():
                 n = 1
             except Exception as e:
                 print(f"[subs] свежая сводка: {e}", file=sys.stderr)
-        send(f"Добавлен {subs.get(cid, cid)}" + (f", отправил ему последних сводок: {n}." if n else "."), [own])
+        send(f"➕ Новый получатель: {subs.get(cid, cid)}" + (f", отправил ему последних сводок: {n}." if n else ".")
+             + f"\nУбрать: /remove {cid}", [own])
 
 
 def remember_pending(cid, name):

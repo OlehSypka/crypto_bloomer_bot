@@ -297,6 +297,109 @@ def news_last_24h(max_per_feed=12):
     return items
 
 
+# ---------- Bybit: фандинг, открытый интерес, листинги ----------
+
+BYBIT = "https://api.bybit.com"
+
+
+class Bybit:
+    """Публичные данные Bybit (без ключа). Любая ошибка — просто пропускаем блок."""
+
+    def __init__(self):
+        self.linear, self.spot = {}, set()
+        try:
+            for t in get_json(f"{BYBIT}/v5/market/tickers?category=linear")["result"]["list"]:
+                self.linear[t["symbol"]] = t
+        except Exception as e:
+            print(f"[bybit] фьючерсы: {e}", file=sys.stderr)
+        try:
+            self.spot = {t["symbol"] for t in get_json(f"{BYBIT}/v5/market/tickers?category=spot")["result"]["list"]}
+        except Exception as e:
+            print(f"[bybit] спот: {e}", file=sys.stderr)
+
+    @property
+    def ok(self):
+        return bool(self.linear or self.spot)
+
+    def perp_symbol(self, sym):
+        sym = sym.upper()
+        for prefix in ("", "1000", "10000", "1000000"):
+            if f"{prefix}{sym}USDT" in self.linear:
+                return f"{prefix}{sym}USDT"
+        return None
+
+    def oi_change_24h(self, perp):
+        try:
+            rows = get_json(f"{BYBIT}/v5/market/open-interest?category=linear&symbol={perp}"
+                            f"&intervalTime=1h&limit=25")["result"]["list"]  # новые сначала
+            now, before = float(rows[0]["openInterest"]), float(rows[-1]["openInterest"])
+            return (now / before - 1) * 100 if before else None
+        except Exception as e:
+            print(f"[bybit] OI {perp}: {e}", file=sys.stderr)
+            return None
+
+    def describe(self, sym, with_oi=True):
+        """Строка про монету на Bybit: есть ли спот/фьючерс, фандинг, изменение открытого интереса."""
+        if not self.ok:
+            return ""
+        spot = f"{sym.upper()}USDT" in self.spot
+        perp = self.perp_symbol(sym)
+        if not spot and not perp:
+            return "Bybit: монеты нет ни на споте, ни во фьючерсах"
+        parts = [f"Bybit: спот {'✅' if spot else '—'}, фьючерс {'✅' if perp else '— (шорт недоступен)'}"]
+        if perp:
+            t = self.linear[perp]
+            try:
+                fr = float(t.get("fundingRate") or 0) * 100
+                if fr >= 0.05:
+                    label = "высокий: почти все в лонг, рынок перекошен в рост"
+                elif fr >= 0.02:
+                    label = "повышенный: больше лонгов"
+                elif fr <= -0.05:
+                    label = "сильно отрицательный: почти все в шорт, возможен шорт-сквиз"
+                elif fr < 0:
+                    label = "отрицательный: больше шортов"
+                else:
+                    label = "обычный"
+                parts.append(f"фандинг {fr:+.3f}% ({label})")
+            except (TypeError, ValueError):
+                pass
+            try:
+                oi_usd = float(t.get("openInterestValue") or 0)
+                if oi_usd:
+                    oi = f"открытый интерес {fmt_usd(oi_usd)}"
+                    ch = self.oi_change_24h(perp) if with_oi else None
+                    if ch is not None:
+                        oi += f" ({fmt_pct(ch)} за 24ч"
+                        oi += ", ставки с плечом быстро растут)" if ch >= 30 else ")"
+                    parts.append(oi)
+            except (TypeError, ValueError):
+                pass
+        return " · ".join(parts)
+
+
+def bybit_listings(days=3, limit=20):
+    """Анонсы Bybit о новых листингах и делистингах за последние N дней."""
+    since = (datetime.now(timezone.utc) - timedelta(days=days)).timestamp() * 1000
+    out = []
+    for kind, label in (("new_crypto", "листинг"), ("delistings", "делистинг")):
+        try:
+            rows = get_json(f"{BYBIT}/v5/announcements/index?locale=en-US&type={kind}&limit={limit}")["result"]["list"]
+        except Exception as e:
+            print(f"[bybit] анонсы {kind}: {e}", file=sys.stderr)
+            continue
+        for a in rows:
+            ts = float(a.get("dateTimestamp") or a.get("publishTime") or 0)
+            if ts >= since:
+                out.append({"kind": label, "title": a.get("title", "").strip(), "url": a.get("url", "")})
+    return out
+
+
+def mentioned_in(sym, announcements):
+    pat = re.compile(rf"(?<![A-Z0-9]){re.escape(sym.upper())}(?![A-Z0-9])")
+    return [a for a in announcements if pat.search(a["title"].upper())]
+
+
 # ---------- пересказ новостей через Claude (необязательно) ----------
 
 SYSTEM_PROMPT = """Ты готовишь короткую информационную сводку по крипторынку для Telegram на русском языке.
@@ -305,16 +408,20 @@ SYSTEM_PROMPT = """Ты готовишь короткую информацион
 - Мнения аналитиков и компаний пересказывай только с указанием, кто это сказал (по данным из новостей). Ничего не выдумывай.
 - Пиши простым языком, без жаргона. Обычный текст без Markdown, можно эмодзи для пунктов.
 - Структура: «Главное за сутки» (3–6 пунктов), «Что говорят аналитики» (если в новостях есть мнения), «На что обратить внимание» (события и риски ближайших дней).
+- Если в новостях или анонсах бирж есть листинги, делистинги или крупные события по монетам из списка «Монеты в блоке перегрева» — обязательно отметь это отдельным пунктом «Листинги и события по горячим монетам». Если таких новостей нет, так и напиши одной строкой.
 - Объём не больше 1800 символов."""
 
 
-def summarize_with_claude(news, market_text):
+def summarize_with_claude(news, market_text, hot_symbols=(), announcements=()):
     key = os.getenv("ANTHROPIC_API_KEY")
     if not key or not news:
         return None
     lines = [f"- [{n['source']}] {n['title']} — {n['desc']}" for n in news[:60]]
     user = (
         "Данные рынка на сейчас:\n" + market_text +
+        "\n\nМонеты в блоке перегрева: " + (", ".join(hot_symbols) or "нет") +
+        "\n\nАнонсы Bybit о листингах/делистингах за 3 дня:\n" +
+        ("\n".join(f"- [{a['kind']}] {a['title']}" for a in announcements) or "нет") +
         "\n\nНовости за последние 24 часа:\n" + "\n".join(lines)
     )
     try:
@@ -340,6 +447,24 @@ def build_message():
     now = datetime.now(TZ)
     parts = [f"📊 Крипто-сводка · {now:%d.%m.%Y %H:%M}"]
     market_lines = []
+    hot_symbols = []
+    try:
+        bybit = Bybit()
+    except Exception as e:
+        print(f"[bybit] {e}", file=sys.stderr)
+        bybit = None
+    try:
+        listings = bybit_listings()
+    except Exception as e:
+        print(f"[bybit] анонсы: {e}", file=sys.stderr)
+        listings = []
+
+    def bybit_line(sym):
+        try:
+            return bybit.describe(sym) if bybit else ""
+        except Exception as e:
+            print(f"[bybit] {sym}: {e}", file=sys.stderr)
+            return ""
 
     # Крипта
     try:
@@ -358,6 +483,7 @@ def build_message():
                     f"{label}: {fmt_usd(c['current_price'])} | 24ч {fmt_pct(c.get('price_change_percentage_24h_in_currency'))}"
                     f" | 7д {fmt_pct(c.get('price_change_percentage_7d_in_currency'))} | кап. {fmt_usd(c.get('market_cap'))}"
                     f"\n   {rsi_note(ind['rsi'])}{trend}"
+                    + (f"\n   {bl}" if (bl := bybit_line(label)) else "")
                 )
         parts.append("\n".join(lines))
         market_lines += lines
@@ -402,10 +528,19 @@ def build_message():
                     details.append(f"объём {ratio:.0f}% от кап.")
                 details.append(f"кап. {fmt_usd(cap)}, цена {fmt_usd(c['current_price'])}")
                 marks = " ".join(("✅ " if ok else "▫️ ") + name for name, ok in checks)
+                sym = c["symbol"].upper()
+                hot_symbols.append(sym)
+                extra = []
+                bl = bybit_line(sym)
+                if bl:
+                    extra.append(f"   {bl}")
+                for a in mentioned_in(sym, listings):
+                    extra.append(f"   📢 Bybit ({a['kind']}): {a['title']}")
                 g.append(
                     f"• {c['symbol'].upper()} ({c['name']}): " + " · ".join(details)
                     + f"\n   {marks} → {score} из 5, {heat_label(score)}"
                     + (f"\n{momentum_note(c, trending)}" if momentum_note(c, trending) else "")
+                    + "".join("\n" + e for e in extra)
                 )
             g.append("Перегрев значит, что риск отката выше обычного, но не говорит, когда и будет ли он. "
                      "Перегретая монета может ещё вырасти, прежде чем развернуться.")
@@ -462,9 +597,16 @@ def build_message():
         print(f"[soxl] {e}", file=sys.stderr)
         parts.append("📈 SOXL: котировка сейчас недоступна.")
 
+    # Анонсы Bybit
+    if listings:
+        b = ["📢 Bybit, анонсы за 3 дня:"]
+        for a in listings[:6]:
+            b.append(f"• [{a['kind']}] {a['title']}")
+        parts.append("\n".join(b))
+
     # Новости
     news = news_last_24h()
-    summary = summarize_with_claude(news, "\n".join(market_lines))
+    summary = summarize_with_claude(news, "\n".join(market_lines), hot_symbols, listings)
     if summary:
         parts.append("📰 " + summary)
     elif news:

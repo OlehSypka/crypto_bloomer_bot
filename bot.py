@@ -1246,20 +1246,39 @@ def lsr_stats():
         return None
 
 
+def channel_ids():
+    """Каналы и группы из списка получателей."""
+    return [cid for cid, name in read_subscribers().items() if name.startswith("канал")]
+
+
 def refresh_lsr_stats():
-    """Раз в неделю пересчитывает анализ за ~2,5 месяца и присылает итог владельцу."""
+    """Раз в сутки (в LSR_HOUR по местному времени) пересчитывает анализ за ~2,5 месяца
+    и публикует итог в канал (если канала нет — владельцу)."""
     store = storage()
     if store is None or os.getenv("LSR_ANALYSIS", "1") == "0":
         return
+    now = datetime.now(TZ)
+    have = store.exists("lsr:stats:v2")
+    due = now.hour == int(os.getenv("LSR_HOUR", "10"))
     try:
-        if store.exists("lsr:stats:v2") or not store.set("lsr:lock:v2", "1", nx=True, ex=2 * 3600):
+        if have and not due:
+            return
+        if not store.set(f"lsr:done:{now:%Y-%m-%d}", "1", nx=True, ex=36 * 3600):
+            if have:
+                return
+        if not store.set("lsr:lock:v2", "1", nx=True, ex=2 * 3600):
             return
         import analysis
         samples, days = analysis.collect(get_json, pump_min=ALERT_PREFILTER)
         stats = analysis.summarize(samples, days, ALERT_PREFILTER)
-        store.set("lsr:stats:v2", json.dumps(stats), ex=7 * 24 * 3600)
-        if owner_id():
-            send(analysis.report(stats), [owner_id()])
+        store.set("lsr:stats:v2", json.dumps(stats), ex=3 * 24 * 3600)
+        store.delete("lsr:lock:v2")
+        text = analysis.report(stats)
+        if os.getenv("GLOSSARY", "1") != "0":
+            text += ("\n\n📖 Как читать: «лонгисты» — доля аккаунтов Bybit, ставящих на рост. "
+                     "Бот берёт все пампы от +30% за сутки за ~2,5 месяца и смотрит, при какой доле лонгистов "
+                     "цена потом чаще шла вниз. «Пики» — вершины, после которых монета упала на 15%+.")
+        send(text, channel_ids() or [owner_id()])
     except Exception as e:
         print(f"[analysis] ошибка: {e}", file=sys.stderr)
 

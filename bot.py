@@ -516,10 +516,22 @@ def find_alerts(bybit):
         ]
         score = sum(ok for _, ok in checks)
         turning = off_high <= -ALERT_OFF_HIGH or ch1h <= -ALERT_DROP_1H
+        a = {"base": base, "price": price, "d24": r["d24"], "d7": d7, "rsi": r_, "gap7": gap7,
+             "off_high": off_high, "ch1h": ch1h, "cap": cap, "vol": vol, "score": score, "checks": checks,
+             "reason": None, "long_text": None}
         if score >= ALERT_MIN_SCORE and turning:
-            alerts.append({"base": base, "price": price, "d24": r["d24"], "d7": d7, "rsi": r_, "gap7": gap7,
-                           "off_high": off_high, "ch1h": ch1h, "cap": cap, "vol": vol,
-                           "score": score, "checks": checks})
+            a["reason"] = "heat"
+        if r["cat"] == "linear" and os.getenv("ALERT_ON_LONGS", "1") != "0":
+            try:
+                text, sig = long_analysis(base)
+            except Exception as e:
+                print(f"[alerts] лонгисты {base}: {e}", file=sys.stderr)
+                text, sig = "", False
+            a["long_text"] = text
+            if sig and not a["reason"]:
+                a["reason"] = "longs"
+        if a["reason"]:
+            alerts.append(a)
     alerts.sort(key=lambda a: (a["score"], a["d24"]), reverse=True)
     return alerts
 
@@ -540,15 +552,20 @@ def format_alert(a, bybit):
         turn.append(f"{fmt_pct(a['ch1h'])} за последний час")
     marks = " ".join(("✅ " if ok else "▫️ ") + n for n, ok in a["checks"])
     lines = [
-        f"🚨 {a['base']} — {heat_label(a['score'])} ({a['score']} из 5), импульс начал ломаться",
+        (f"🚨 {a['base']} — {heat_label(a['score'])} ({a['score']} из 5), импульс начал ломаться"
+         if a.get("reason") == "heat" else
+         f"🚨 {a['base']} — перегрета лонгами после пампа +{a['d24']:.0f}%, возможен разворот (перегрев {a['score']} из 5)"),
         f"Цена {fmt_usd(a['price'])} · " + " · ".join(d),
-        "Разворот: " + ", ".join(turn),
+        ("Разворот: " + ", ".join(turn)) if turn else "Откат от максимума пока небольшой",
         marks,
     ]
     bl = bybit.describe(a["base"])
     if bl:
         lines.append(bl)
-    if (ln := long_note(a["base"])):
+    ln = a.get("long_text")
+    if ln is None:
+        ln = long_note(a["base"])
+    if ln:
         lines.append(ln)
     if bybit.perp_symbol(a["base"]):
         lines.append(trade_plan(a["price"]))
@@ -1233,7 +1250,7 @@ def find_peaks(times, closes, longs):
         rise = (c[i] / min(c[i - 12:i]) - 1) * 100
         drop = (min(c[i + 1:i + 13]) / c[i] - 1) * 100
         if rise >= PEAK_RISE and drop <= -PEAK_DROP and times[i] in longs:
-            found.append({"long": longs[times[i]], "rise": rise, "drop": drop})
+            found.append({"t": times[i], "long": longs[times[i]], "rise": rise, "drop": drop})
     return found
 
 
@@ -1283,15 +1300,24 @@ def coin_long_profile(base):
 
 
 def long_note(base):
-    """Строка про лонгистов: сначала по истории самой монеты, если её мало — по всем пампам Bybit."""
+    return long_analysis(base)[0]
+
+
+def long_analysis(base):
+    """(текст, сигнал): лонгисты сейчас, история монеты и её прошлые пики перед падением."""
     lp = current_long(base)
     if lp is None:
-        return ""
+        return "", False
     try:
         prof = coin_long_profile(base)
     except Exception as e:
         print(f"[long] профиль {base}: {e}", file=sys.stderr)
         prof = None
+    text, sig = _long_text(base, lp, prof)
+    return text, sig
+
+
+def _long_text(base, lp, prof):
     if prof:
         part = "low" if lp < prof["q1"] else "mid" if lp < prof["q2"] else "high"
         x = prof[part]
@@ -1307,31 +1333,33 @@ def long_note(base):
             pl = sorted(p["long"] for p in pk)
             med = statistics.median(pl)
             lo, hi = pl[len(pl) // 4], pl[(3 * len(pl)) // 4]
-            peak_line = (f"\n📍 На прошлых пиках {base} перед падением (рост {PEAK_RISE:g}%+, потом −{PEAK_DROP:g}% и больше, "
-                         f"{len(pk)} раз за ~{prof['days']:.0f} дн.) лонгистов было "
-                         + (f"{lo:.0f}–{hi:.0f}%, в середине {med:.0f}%" if len(pk) >= 3 else ", ".join(f"{v:.0f}%" for v in pl))
-                         + f" (обычно у монеты {prof['median_long']:.0f}%).")
+            rows = []
+            for p_ in sorted(pk, key=lambda p_: p_["t"], reverse=True)[:6]:
+                d = datetime.fromtimestamp(p_["t"] / 1000, TZ)
+                rows.append(f"   • {d:%d.%m %H:%M} — лонгистов {p_['long']:.0f}%, рост {p_['rise']:+.0f}% → потом {p_['drop']:.0f}%")
+            peak_line = (f"\n📍 Прошлые пики {base} перед падением за ~{prof['days']:.0f} дн. ({len(pk)} раз"
+                         + (", показаны последние 6" if len(pk) > 6 else "") + "):\n" + "\n".join(rows)
+                         + (f"\n   На пиках лонгистов было {lo:.0f}–{hi:.0f}%, в середине {med:.0f}%" if len(pk) >= 3 else "")
+                         + f"\n   Обычно у монеты лонгистов {prof['median_long']:.0f}%.")
             peak_signal = len(pk) >= 3 and med - prof["median_long"] >= 5 and lp >= lo
             if peak_signal:
                 peak_line += " Сейчас лонгистов столько же, сколько бывало на этих пиках."
         if x["signal"] or peak_signal:
-            return "⚠️ " + head[2:] + " → монета перегрета лонгами, возможен разворот вниз." + peak_line
-        return head + " — разворот при такой доле не чаще обычного." + peak_line
-    if lp is None:
-        return ""
+            return "⚠️ " + head[2:] + " → монета перегрета лонгами, возможен разворот вниз." + peak_line, True
+        return head + " — разворот при такой доле не чаще обычного." + peak_line, False
     stats = lsr_stats()
     if not stats:
-        return f"👥 Лонгистов {lp:.0f}% аккаунтов на Bybit"
+        return f"👥 Лонгистов {lp:.0f}% аккаунтов на Bybit", False
     import analysis
     b = stats["buckets"].get(analysis.bucket_of(lp)) or {}
     base_rev, days = stats["base"].get("rev"), stats.get("days")
     if not b.get("n"):
-        return f"👥 Лонгистов {lp:.0f}% аккаунтов — за ~{days} дн. таких случаев после пампа не было"
+        return f"👥 Лонгистов {lp:.0f}% аккаунтов — за ~{days} дн. таких случаев после пампа не было", False
     if b.get("signal"):
         return (f"⚠️ Возможен разворот: лонгистов {lp:.0f}% аккаунтов. За ~{days} дн. после пампов при такой доле "
-                f"цена через сутки была ниже в {b['rev']:g}% случаев ({b['n']} случаев) против {base_rev:g}% в среднем.")
+                f"цена через сутки была ниже в {b['rev']:g}% случаев ({b['n']} случаев) против {base_rev:g}% в среднем."), True
     return (f"👥 Лонгистов {lp:.0f}% аккаунтов — за ~{days} дн. при такой доле разворот был не чаще обычного "
-            f"({b['rev']:g}% против {base_rev:g}% в среднем, {b['n']} случаев).")
+            f"({b['rev']:g}% против {base_rev:g}% в среднем, {b['n']} случаев)."), False
 
 
 def asia_close_hour():

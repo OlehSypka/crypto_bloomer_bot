@@ -470,7 +470,7 @@ def coingecko_by_symbols(symbols):
     return out
 
 
-def find_alerts(bybit):
+def find_alerts(bybit, scan=False, prefilter=None):
     """Монеты Bybit с сильным перегревом, у которых импульс начал ломаться."""
     rows = {}
     for cat, tickers in (("linear", bybit.linear), ("spot", bybit.spot)):
@@ -482,7 +482,7 @@ def find_alerts(bybit):
                 d24 = float(t.get("price24hPcnt") or 0) * 100
             except ValueError:
                 continue
-            if d24 >= ALERT_PREFILTER and (base not in rows or cat == "linear"):
+            if d24 >= (prefilter or ALERT_PREFILTER) and (base not in rows or cat == "linear"):
                 rows[base] = {"cat": cat, "sym": sym, "t": t, "d24": d24}
     if not rows:
         return []
@@ -530,8 +530,14 @@ def find_alerts(bybit):
             a["long_text"] = text
             if sig and not a["reason"]:
                 a["reason"] = "longs"
-        if a["reason"]:
+        if a["reason"] or scan:
+            a["long_signal"] = bool(a["long_text"] and a["long_text"].startswith("⚠️"))
+            a["n_peaks"] = (a["long_text"] or "").count("   • ")
             alerts.append(a)
+    if scan:
+        alerts.sort(key=lambda a: (a["long_signal"], a["score"] + (a["off_high"] <= -ALERT_OFF_HIGH),
+                                   a["n_peaks"], a["d24"]), reverse=True)
+        return alerts
     alerts.sort(key=lambda a: (a["score"], a["d24"]), reverse=True)
     return alerts
 
@@ -552,7 +558,10 @@ def format_alert(a, bybit):
         turn.append(f"{fmt_pct(a['ch1h'])} за последний час")
     marks = " ".join(("✅ " if ok else "▫️ ") + n for n, ok in a["checks"])
     lines = [
-        (f"🚨 {a['base']} — {heat_label(a['score'])} ({a['score']} из 5), импульс начал ломаться"
+        (f"🔎 {a['base']} — +{a['d24']:.0f}% за сутки · перегрев {a['score']} из 5 ({heat_label(a['score'])})"
+         + (" · ⚠️ перегрета лонгами" if a.get("long_signal") else "")
+         if a.get("reason") == "scan" else
+         f"🚨 {a['base']} — {heat_label(a['score'])} ({a['score']} из 5), импульс начал ломаться"
          if a.get("reason") == "heat" else
          f"🚨 {a['base']} — перегрета лонгами после пампа +{a['d24']:.0f}%, возможен разворот (перегрев {a['score']} из 5)"),
         f"Цена {fmt_usd(a['price'])} · " + " · ".join(d),
@@ -599,6 +608,23 @@ def trade_plan(entry):
         "Комиссии и проскальзывание не учтены; на резком движении стоп может исполниться хуже.",
     ]
     return "\n".join(lines)
+
+
+def run_scan(n=3, prefilter=15.0):
+    """Подборка «прямо сейчас»: монеты Bybit после роста, ближе всего к перегреву, с прошлыми пиками."""
+    bybit = Bybit()
+    if not bybit.ok:
+        return 0
+    found = find_alerts(bybit, scan=True, prefilter=prefilter)[:n]
+    if not found:
+        send(f"🔎 Сейчас на Bybit нет монет с ростом от +{prefilter:g}% за сутки — смотреть не на что.")
+        return 0
+    send(f"🔎 Подборка прямо сейчас: {len(found)} монеты Bybit после роста, ближе всего к перегреву. "
+         "Это не тревога, а срез рынка на этот момент — пороги тревог они могут и не проходить.")
+    for a in found:
+        a["reason"] = "scan"
+        send(format_alert(a, bybit))
+    return len(found)
 
 
 def run_alerts(dry=False):
@@ -1394,6 +1420,14 @@ if __name__ == "__main__":
         sys.exit("Не задан TELEGRAM_BOT_TOKEN: добавьте токен бота в Render → Environment.")
 
     process_updates()
+
+    if os.getenv("SCAN_NOW") == "1":
+        store = storage()
+        if store is None or store.set(f"scan:{datetime.now(TZ):%Y-%m-%d-%H}", "1", nx=True, ex=3 * 3600):
+            try:
+                run_scan(int(os.getenv("SCAN_COUNT", "3")), float(os.getenv("SCAN_MIN_GAIN", "15")))
+            except Exception as e:
+                print(f"[scan] ошибка: {e}", file=sys.stderr)
 
     if os.getenv("ALERTS", "1") != "0":
         try:

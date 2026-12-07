@@ -18,6 +18,7 @@
 
 import json
 import math
+import statistics
 import os
 import re
 import sys
@@ -635,6 +636,7 @@ RSI (0–100) — насколько резко цена шла вверх ил�
 • около +0.01% — обычный;
 • ниже 0 — больше шортов; ниже −0.05% — возможен «шорт-сквиз», резкий скачок вверх.
 Лонгисты — какая доля аккаунтов на Bybit сейчас ставит на рост этой монеты (считаются люди, а не деньги). Для каждой монеты бот смотрит её собственную историю за ~83 дня: делит её на три части — мало, обычно и много лонгистов — и считает, как часто после этого цена через сутки была ниже. «Обычно 48–61%» — средняя треть для этой монеты. «⚠️ Перегрета лонгами, возможен разворот» появляется, только если при такой доле лонгистов эта монета разворачивалась вниз заметно чаще своего среднего (минимум на 10 п.п. и не случайно); иначе доля показывается для информации.
+📍 Пики — моменты, когда монета выросла на 15%+ за двое суток, была на вершине и потом упала на 15%+. Бот показывает, сколько лонгистов было на таких вершинах у этой монеты. Если на пиках лонгистов обычно заметно больше, чем в остальное время, и сейчас их столько же — это тоже повод для «⚠️ возможен разворот». Пики видны только задним числом, поэтому это подсказка, а не гарантия.
 Открытый интерес — сколько денег сейчас стоит во фьючерсах на монету. Быстрый рост (+30% за сутки и больше) — рост держится на ставках с плечом.
 
 Индекс страха и жадности (0–100) — «температура» всего рынка: 0–25 крайний страх (паника), 75–100 крайняя жадность (эйфория).
@@ -1216,6 +1218,25 @@ def current_long(base):
     return None
 
 
+PEAK_RISE = float(os.getenv("PEAK_RISE", "15"))   # рост до пика за 48ч, %
+PEAK_DROP = float(os.getenv("PEAK_DROP", "15"))   # падение после пика за 48ч, %
+
+
+def find_peaks(times, closes, longs):
+    """Пики: цена выросла на PEAK_RISE%+ за 48ч, это максимум в окне ±24ч, а потом за 48ч упала на PEAK_DROP%+.
+    Возвращает доли лонгистов в моменты таких пиков."""
+    c = [closes[t] for t in times]
+    found = []
+    for i in range(12, len(c) - 12):
+        if c[i] != max(c[i - 6:i + 7]):
+            continue
+        rise = (c[i] / min(c[i - 12:i]) - 1) * 100
+        drop = (min(c[i + 1:i + 13]) / c[i] - 1) * 100
+        if rise >= PEAK_RISE and drop <= -PEAK_DROP and times[i] in longs:
+            found.append({"long": longs[times[i]], "rise": rise, "drop": drop})
+    return found
+
+
 def coin_long_profile(base):
     """История конкретной монеты за ~83 дня (4-часовые данные Bybit): при какой доле лонгистов
     цена через сутки чаще оказывалась ниже. Делим её историю на трети по доле лонгистов."""
@@ -1247,7 +1268,9 @@ def coin_long_profile(base):
             "mid": [r for lp, r in pairs if q1 <= lp < q2],
             "high": [r for lp, r in pairs if lp >= q2],
         }
-        out = {"q1": q1, "q2": q2, "base_rev": base_rev * 100, "days": len(pairs) * 4 / 24}
+        out = {"q1": q1, "q2": q2, "base_rev": base_rev * 100, "days": len(pairs) * 4 / 24,
+               "median_long": statistics.median(longs),
+               "peaks": find_peaks(times, closes, {int(a["timestamp"]): float(a["buyRatio"]) * 100 for a in ar})}
         for k, rows in thirds.items():
             n = len(rows)
             rev = sum(r < 0 for r in rows) / n if n else 0
@@ -1277,9 +1300,23 @@ def long_note(base):
         head = (f"👥 Лонгистов {lp:.0f}% аккаунтов (у {base} обычно {prof['q1']:.0f}–{prof['q2']:.0f}%). "
                 f"За ~{prof['days']:.0f} дн., когда лонгистов было {rng}, цена через сутки была ниже "
                 f"в {x['rev']:.0f}% случаев против {prof['base_rev']:.0f}% в среднем по этой монете")
-        if x["signal"]:
-            return "⚠️ " + head[2:] + " → монета перегрета лонгами, возможен разворот вниз."
-        return head + " — разворот при такой доле не чаще обычного."
+        pk = prof["peaks"]
+        peak_line = ""
+        peak_signal = False
+        if pk:
+            pl = sorted(p["long"] for p in pk)
+            med = statistics.median(pl)
+            lo, hi = pl[len(pl) // 4], pl[(3 * len(pl)) // 4]
+            peak_line = (f"\n📍 На прошлых пиках {base} перед падением (рост {PEAK_RISE:g}%+, потом −{PEAK_DROP:g}% и больше, "
+                         f"{len(pk)} раз за ~{prof['days']:.0f} дн.) лонгистов было "
+                         + (f"{lo:.0f}–{hi:.0f}%, в середине {med:.0f}%" if len(pk) >= 3 else ", ".join(f"{v:.0f}%" for v in pl))
+                         + f" (обычно у монеты {prof['median_long']:.0f}%).")
+            peak_signal = len(pk) >= 3 and med - prof["median_long"] >= 5 and lp >= lo
+            if peak_signal:
+                peak_line += " Сейчас лонгистов столько же, сколько бывало на этих пиках."
+        if x["signal"] or peak_signal:
+            return "⚠️ " + head[2:] + " → монета перегрета лонгами, возможен разворот вниз." + peak_line
+        return head + " — разворот при такой доле не чаще обычного." + peak_line
     if lp is None:
         return ""
     stats = lsr_stats()

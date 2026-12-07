@@ -31,6 +31,7 @@ def collect(get_json, pump_min=30.0, log=print):
     tickers = get_json(f"{BYBIT}/v5/market/tickers?category=linear")["result"]["list"]
     symbols = [t["symbol"] for t in tickers if t["symbol"].endswith("USDT")]
     samples = []
+    collect.peak_longs, collect.all_longs = [], []
     for i, sym in enumerate(symbols):
         try:
             kl = get_json(f"{BYBIT}/v5/market/kline?category=linear&symbol={sym}&interval=240&limit=1000")["result"]["list"]
@@ -43,6 +44,13 @@ def collect(get_json, pump_min=30.0, log=print):
             continue
         candles = sorted((int(k[0]), float(k[3]), float(k[4])) for k in kl)  # (время, low, close)
         idx = {t: j for j, (t, _, _) in enumerate(candles)}
+        lmap = {int(a["timestamp"]): float(a["buyRatio"]) * 100 for a in ar}
+        collect.all_longs += list(lmap.values())
+        c = [x[2] for x in candles]
+        for j in range(12, len(c) - 12):  # пики: рост 15%+ за 48ч, вершина ±24ч, затем падение 15%+ за 48ч
+            if c[j] == max(c[j - 6:j + 7]) and candles[j][0] in lmap and min(c[j - 12:j]) and \
+                    c[j] / min(c[j - 12:j]) >= 1.15 and min(c[j + 1:j + 13]) / c[j] <= 0.85:
+                collect.peak_longs.append(lmap[candles[j][0]])
         last = -10 ** 9
         for t, br in sorted((int(a["timestamp"]), float(a["buyRatio"])) for a in ar):
             j = idx.get(t)
@@ -83,6 +91,11 @@ def summarize(samples, days, pump_min):
     base = block(samples)
     p0 = base.get("rev", 0) / 100
     out = {"pump_min": pump_min, "days": round(days), "base": base, "buckets": {}, "updated": int(time.time())}
+    pk, al = getattr(collect, "peak_longs", []), getattr(collect, "all_longs", [])
+    if pk and al:
+        out["peaks"] = {"n": len(pk), "median": round(statistics.median(pk), 1),
+                        "q25": round(sorted(pk)[len(pk) // 4], 1), "q75": round(sorted(pk)[3 * len(pk) // 4], 1),
+                        "overall_median": round(statistics.median(al), 1)}
     for lo, hi in BUCKETS:
         key = f"{lo}-{min(hi, 100)}"
         b = block([s for s in samples if lo <= s["long"] < hi])
@@ -109,6 +122,11 @@ def report(stats):
         mark = " ⚠️ чаще разворот" if x.get("signal") else ""
         lines.append(f"• лонгистов {key}%: {x['n']} случаев, ниже через сутки в {x['rev']:g}%, "
                      f"типично {x['med_r24']:+g}%{mark}")
+    if stats.get("peaks"):
+        pk = stats["peaks"]
+        lines += ["", f"📍 На пиках перед падением (рост 15%+ за 2 дня, потом −15% и больше) — {pk['n']} случаев: "
+                      f"лонгистов было {pk['q25']:g}–{pk['q75']:g}%, в середине {pk['median']:g}%, "
+                      f"а в обычное время в середине {pk['overall_median']:g}%."]
     sig = [k for k, x in stats["buckets"].items() if x.get("signal")]
     lines.append("")
     if sig:

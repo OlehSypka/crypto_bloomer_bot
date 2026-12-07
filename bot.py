@@ -1181,7 +1181,7 @@ def lsr_stats():
     """Последний анализ «доля лонгистов → разворот» из хранилища."""
     store = storage()
     try:
-        v = store.get("lsr:stats") if store is not None else None
+        v = store.get("lsr:stats:v2") if store is not None else None
         return json.loads(v) if v else None
     except Exception:
         return None
@@ -1193,12 +1193,12 @@ def refresh_lsr_stats():
     if store is None or os.getenv("LSR_ANALYSIS", "1") == "0":
         return
     try:
-        if store.exists("lsr:stats") or not store.set("lsr:lock", "1", nx=True, ex=2 * 3600):
+        if store.exists("lsr:stats:v2") or not store.set("lsr:lock", "1", nx=True, ex=2 * 3600):
             return
         import analysis
         samples, days = analysis.collect(get_json, pump_min=ALERT_PREFILTER)
         stats = analysis.summarize(samples, days, ALERT_PREFILTER)
-        store.set("lsr:stats", json.dumps(stats), ex=7 * 24 * 3600)
+        store.set("lsr:stats:v2", json.dumps(stats), ex=7 * 24 * 3600)
         if owner_id():
             send(analysis.report(stats), [owner_id()])
     except Exception as e:

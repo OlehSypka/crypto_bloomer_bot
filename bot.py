@@ -546,6 +546,8 @@ def format_alert(a, bybit):
     bl = bybit.describe(a["base"])
     if bl:
         lines.append(bl)
+    if (ln := long_note(a["base"])):
+        lines.append(ln)
     if bybit.perp_symbol(a["base"]):
         lines.append(trade_plan(a["price"]))
     lines.append("Это не прогноз: после отката памп иногда продолжается. Решение за вами.")
@@ -631,6 +633,7 @@ RSI (0–100) — насколько резко цена шла вверх ил�
 • выше +0.05% — почти все в лонг, перекос в рост (часто бывает перед резким сбросом);
 • около +0.01% — обычный;
 • ниже 0 — больше шортов; ниже −0.05% — возможен «шорт-сквиз», резкий скачок вверх.
+Лонгисты — какая доля аккаунтов на Bybit сейчас ставит на рост этой монеты (считаются люди, а не деньги). Раз в неделю бот проверяет на истории за ~2,5 месяца, при какой доле лонгистов монеты после пампа чаще разворачивались вниз. «⚠️ Возможен разворот» появляется, только если при такой доле развороты были заметно чаще среднего; иначе доля показывается просто для информации.
 Открытый интерес — сколько денег сейчас стоит во фьючерсах на монету. Быстрый рост (+30% за сутки и больше) — рост держится на ставках с плечом.
 
 Индекс страха и жадности (0–100) — «температура» всего рынка: 0–25 крайний страх (паника), 75–100 крайняя жадность (эйфория).
@@ -643,7 +646,8 @@ ALERT_GLOSSARY = """📖 Расшифровка
 Перегрев N из 5 — сколько признаков совпало (рост, RSI, отрыв от средней, объём, малая кап.); 4–5 — сильный.
 RSI (0–100): выше 80 — сильная перекупленность. Импульс начал ломаться — цена уже откатила от максимума суток или падает последний час.
 Фандинг выше +0.05% — почти все в лонг. Ликвидация — цена, при которой биржа закроет позицию и заберёт всю маржу; стоп должен стоять раньше неё.
-Маржа — ваши деньги в сделке; позиция = маржа × плечо."""
+Маржа — ваши деньги в сделке; позиция = маржа × плечо.
+Лонгисты — доля аккаунтов Bybit, ставящих на рост; «⚠️ возможен разворот» — при такой доле после пампов цена чаще шла вниз (по истории ~2,5 мес.)."""
 
 
 def glossary():
@@ -824,6 +828,11 @@ def build_message(asia=False):
                 ]
                 if (mn := momentum_note(c, trending)):
                     block.append("⚡ " + mn.strip())
+                try:
+                    if (ln := long_note(sym)):
+                        block.append(ln)
+                except Exception as e:
+                    print(f"[long] {sym}: {e}", file=sys.stderr)
                 block += [("🏦 " + e.strip()) if "Bybit:" in e and "📢" not in e else e.strip() for e in extra]
                 g.append("\n".join(block))
             body = f"\n\n{SEP}\n".join(g[1:])
@@ -1165,17 +1174,65 @@ def send(text, targets=None):
             print(f"[telegram] не удалось отправить в {chat_id}: {e}", file=sys.stderr)
 
 
-def run_analysis_once():
-    """Разовый анализ «доля лонгистов → разворот после пампа» (версия в ключе, чтобы перезапустить — сменить)."""
-    ver = os.getenv("ANALYSIS_VERSION", "v1")
+def lsr_stats():
+    """Последний анализ «доля лонгистов → разворот» из хранилища."""
     store = storage()
-    if store is None or ver == "off" or not store.set(f"analysis:{ver}", "1", nx=True, ex=30 * 24 * 3600):
+    try:
+        v = store.get("lsr:stats") if store is not None else None
+        return json.loads(v) if v else None
+    except Exception:
+        return None
+
+
+def refresh_lsr_stats():
+    """Раз в неделю пересчитывает анализ за ~2,5 месяца и присылает итог владельцу."""
+    store = storage()
+    if store is None or os.getenv("LSR_ANALYSIS", "1") == "0":
         return
     try:
+        if store.exists("lsr:stats") or not store.set("lsr:lock", "1", nx=True, ex=2 * 3600):
+            return
         import analysis
-        analysis.run(get_json)
+        samples, days = analysis.collect(get_json, pump_min=ALERT_PREFILTER)
+        stats = analysis.summarize(samples, days, ALERT_PREFILTER)
+        store.set("lsr:stats", json.dumps(stats), ex=7 * 24 * 3600)
+        if owner_id():
+            send(analysis.report(stats), [owner_id()])
     except Exception as e:
         print(f"[analysis] ошибка: {e}", file=sys.stderr)
+
+
+def current_long(base):
+    """Доля аккаунтов в лонге на Bybit сейчас, %."""
+    for prefix in ("", "1000", "10000", "1000000"):
+        try:
+            rows = get_json(f"{BYBIT}/v5/market/account-ratio?category=linear&symbol={prefix}{base}USDT"
+                            f"&period=1h&limit=1")["result"]["list"]
+            if rows:
+                return float(rows[0]["buyRatio"]) * 100
+        except Exception:
+            continue
+    return None
+
+
+def long_note(base):
+    """Строка про лонгистов с историей разворотов при такой доле."""
+    lp = current_long(base)
+    if lp is None:
+        return ""
+    stats = lsr_stats()
+    if not stats:
+        return f"👥 Лонгистов {lp:.0f}% аккаунтов на Bybit"
+    import analysis
+    b = stats["buckets"].get(analysis.bucket_of(lp)) or {}
+    base_rev, days = stats["base"].get("rev"), stats.get("days")
+    if not b.get("n"):
+        return f"👥 Лонгистов {lp:.0f}% аккаунтов — за ~{days} дн. таких случаев после пампа не было"
+    if b.get("signal"):
+        return (f"⚠️ Возможен разворот: лонгистов {lp:.0f}% аккаунтов. За ~{days} дн. после пампов при такой доле "
+                f"цена через сутки была ниже в {b['rev']:g}% случаев ({b['n']} случаев) против {base_rev:g}% в среднем.")
+    return (f"👥 Лонгистов {lp:.0f}% аккаунтов — за ~{days} дн. при такой доле разворот был не чаще обычного "
+            f"({b['rev']:g}% против {base_rev:g}% в среднем, {b['n']} случаев).")
 
 
 def asia_close_hour():
@@ -1218,7 +1275,6 @@ if __name__ == "__main__":
             print(f"[alerts] ошибка: {e}", file=sys.stderr)
 
     kind = should_run()
-    run_analysis_once()
     if kind:
         store = storage()
         slot = f"summary:{datetime.now(TZ) + timedelta(minutes=3):%Y-%m-%d-%H}"
@@ -1236,3 +1292,4 @@ if __name__ == "__main__":
             print("Сводка отправлена." if kind == "regular" else "Сводка после азиатской сессии отправлена.")
     else:
         print(f"Сейчас {datetime.now(TZ):%H:%M} по {TZ.key} — не время сводки.")
+        refresh_lsr_stats()

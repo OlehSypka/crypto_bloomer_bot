@@ -24,5 +24,6 @@
 | `TELEGRAM_CHAT_ID` | желательно | ваш chat id; если не задан, бот отправит тому, кто последним ему писал |
 | `ANTHROPIC_API_KEY` | нет | ключ с console.anthropic.com для пересказа новостей |
 | `SEND_HOURS` | нет | часы отправки, по умолчанию `15,18` |
+| `COINGECKO_API_KEY` | желательно | бесплатный Demo-ключ CoinGecko, чтобы не упираться в лимит запросов |
 
 Проверка без отправки: `python bot.py --dry-run`. Отправить сразу: `FORCE_RUN=1 python bot.py`.

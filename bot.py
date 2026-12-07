@@ -42,10 +42,29 @@ NEWS_FEEDS = [
 
 # ---------- сеть ----------
 
-def http_get(url, timeout=20):
-    req = urllib.request.Request(url, headers=UA)
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.read()
+def http_get(url, timeout=20, retries=3):
+    """GET с повтором при 429 (слишком много запросов): у бесплатных API общие лимиты на IP сервера."""
+    import time
+    import urllib.error
+    headers = dict(UA)
+    cg_key = os.getenv("COINGECKO_API_KEY")
+    if cg_key and "api.coingecko.com" in url:
+        headers["x-cg-demo-api-key"] = cg_key
+    for attempt in range(retries + 1):
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.read()
+        except urllib.error.HTTPError as e:
+            if e.code != 429 or attempt == retries:
+                raise
+            wait = 20 * (attempt + 1)
+            try:
+                wait = max(wait, min(int(e.headers.get("Retry-After", 0)), 90))
+            except (TypeError, ValueError):
+                pass
+            print(f"[429] {url.split('?')[0]} — жду {wait} с и пробую снова", file=sys.stderr)
+            time.sleep(wait)
 
 
 def get_json(url):
@@ -96,7 +115,7 @@ def crypto_market(pages=4):
             if page == 1:
                 raise
             print(f"[coingecko] страница {page}: {e}", file=sys.stderr)
-        time.sleep(3)  # бесплатный API CoinGecko ограничивает частоту запросов
+        time.sleep(6)  # бесплатный API CoinGecko ограничивает частоту запросов
     return coins
 
 
@@ -324,7 +343,9 @@ def build_message():
 # ---------- Telegram ----------
 
 def tg(method, payload):
-    token = os.environ["TELEGRAM_BOT_TOKEN"]
+    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    if not token:
+        sys.exit("Не задан TELEGRAM_BOT_TOKEN: добавьте токен бота в Render → Environment.")
     return post_json(f"https://api.telegram.org/bot{token}/{method}", payload, timeout=30)
 
 
@@ -367,6 +388,8 @@ if __name__ == "__main__":
     if "--dry-run" in sys.argv:
         print(build_message())
     elif should_run():
+        if not os.getenv("TELEGRAM_BOT_TOKEN", "").strip():
+            sys.exit("Не задан TELEGRAM_BOT_TOKEN: добавьте токен бота в Render → Environment.")
         send(build_message())
         print("Отправлено.")
     else:

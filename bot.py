@@ -407,6 +407,13 @@ ALERT_MIN_SCORE = int(os.getenv("ALERT_MIN_SCORE", "4"))        # минимум
 ALERT_OFF_HIGH = float(os.getenv("ALERT_OFF_HIGH", "10"))       # откат от максимума суток, %
 ALERT_DROP_1H = float(os.getenv("ALERT_DROP_1H", "5"))          # падение за последний час, %
 ALERT_REPEAT_HOURS = int(os.getenv("ALERT_REPEAT_HOURS", "12"))  # не чаще раза в N часов на монету
+# Расчёт позиции по правилам пользователя (только расчёт, бот ничего не торгует)
+TRADE_LEVERAGE = float(os.getenv("TRADE_LEVERAGE", "5"))
+TRADE_TP_PCT = float(os.getenv("TRADE_TP_PCT", "20"))      # тейк-профит, % движения цены от входа
+TRADE_SL_PCT = float(os.getenv("TRADE_SL_PCT", "10"))      # стоп-лосс, % движения цены от входа
+TRADE_MMR_PCT = float(os.getenv("TRADE_MMR_PCT", "0.5"))   # поддерживающая маржа, % (примерно)
+TRADE_BALANCE = float(os.getenv("TRADE_BALANCE", "0"))     # баланс, $ (0 — считать на $100 маржи)
+TRADE_MARGIN_PCT = float(os.getenv("TRADE_MARGIN_PCT", "0"))  # % баланса на сделку
 STABLES = {"USDT", "USDC", "DAI", "FDUSD", "TUSD", "USDE", "PYUSD", "USDS", "USD1", "RLUSD"}
 
 
@@ -539,7 +546,35 @@ def format_alert(a, bybit):
     bl = bybit.describe(a["base"])
     if bl:
         lines.append(bl)
+    if bybit.perp_symbol(a["base"]):
+        lines.append(trade_plan(a["price"]))
     lines.append("Это не прогноз: после отката памп иногда продолжается. Решение за вами.")
+    return "\n".join(lines)
+
+
+def trade_plan(entry):
+    """Расчёт шорта по правилам пользователя: стоп, тейк, ликвидация, деньги. Только арифметика."""
+    lev, tp, sl = TRADE_LEVERAGE, TRADE_TP_PCT, TRADE_SL_PCT
+    stop = entry * (1 + sl / 100)
+    take = entry * (1 - tp / 100)
+    liq_move = (1 / lev - TRADE_MMR_PCT / 100) * 100   # изолированная маржа, без учёта комиссий
+    liq = entry * (1 + liq_move / 100)
+    if TRADE_BALANCE > 0 and TRADE_MARGIN_PCT > 0:
+        margin = TRADE_BALANCE * TRADE_MARGIN_PCT / 100
+        base = f"При балансе ${TRADE_BALANCE:,.0f} и {TRADE_MARGIN_PCT:g}% на сделку: маржа ${margin:,.2f}, позиция ${margin * lev:,.2f}"
+    else:
+        margin = 100.0
+        base = "На каждые $100 маржи: позиция $" + f"{margin * lev:,.0f}"
+    loss, gain = margin * lev * sl / 100, margin * lev * tp / 100
+    lines = [
+        f"📐 Расчёт по вашим правилам (шорт, плечо x{lev:g}):",
+        f"Вход ≈ {fmt_usd(entry)} · Стоп {fmt_usd(stop)} (+{sl:g}% цены = −{sl * lev:g}% маржи)"
+        f" · Тейк {fmt_usd(take)} (−{tp:g}% цены = +{tp * lev:g}% маржи)",
+        f"Ликвидация ≈ {fmt_usd(liq)} (+{liq_move:.1f}% цены)"
+        + (" ⚠️ стоп дальше ликвидации!" if sl >= liq_move else " — стоп сработает раньше"),
+        f"{base} · риск до стопа ≈ −${loss:,.2f} · цель ≈ +${gain:,.2f}",
+        "Комиссии и проскальзывание не учтены; на резком движении стоп может исполниться хуже.",
+    ]
     return "\n".join(lines)
 
 

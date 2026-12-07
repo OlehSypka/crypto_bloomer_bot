@@ -935,7 +935,7 @@ def send_catch_up(cid):
         except Exception:
             text = None
         if text:
-            send("⏪ Последняя сводка (пришла до того, как вас добавили):\n\n" + text.decode(), [cid])
+            send("⏪ Последняя сводка:\n\n" + text.decode(), [cid])
             n += 1
     return n
 
@@ -956,6 +956,7 @@ def process_updates():
         print(f"[subs] getUpdates: {e}", file=sys.stderr)
         return
     if not updates:
+        seed_channels()
         return
     subs = read_subscribers()
     changed, welcome, channels = False, [], []
@@ -1015,9 +1016,8 @@ def process_updates():
     if changed:
         write_subscribers(subs)
     for cid in channels:
-        n = send_catch_up(cid)
-        send(f"📢 Бот добавлен в {subs[cid]} — сводки и тревоги теперь публикуются и там"
-             + (f" (уже выложил последних сводок: {n})." if n else "."), [own])
+        send(f"📢 Бот добавлен в {subs[cid]} — сводки и тревоги теперь публикуются и там.", [own])
+    seed_channels(subs)
     for cid in welcome:
         send("✅ Вас добавили! Сводки приходят в 9:00 (по будням), 15:00 и 18:00 по Берлину, "
              "тревоги — в любое время. Отписаться: /stop", [cid])
@@ -1030,6 +1030,25 @@ def process_updates():
                 print(f"[subs] свежая сводка: {e}", file=sys.stderr)
         send(f"➕ Новый получатель: {subs.get(cid, cid)}" + (f", отправил ему последних сводок: {n}." if n else ".")
              + f"\nУбрать: /remove {cid}", [own])
+
+
+def seed_channels(subs=None):
+    """Новый канал один раз получает последние сводки (или свежую, если сохранённых нет)."""
+    store = storage()
+    if store is None:
+        return
+    subs = subs if subs is not None else read_subscribers()
+    for cid, title in subs.items():
+        if not title.startswith("канал") or not store.set(f"seeded:{cid}", "1", nx=True):
+            continue
+        n = send_catch_up(cid)
+        if n == 0:
+            try:
+                send("📊 Актуальная сводка:\n\n" + build_message(), [cid])
+                n = 1
+            except Exception as e:
+                print(f"[subs] сводка для канала: {e}", file=sys.stderr)
+        print(f"[subs] {title}: выложено сводок {n}")
 
 
 def remember_pending(cid, name):

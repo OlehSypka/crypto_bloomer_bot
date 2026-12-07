@@ -543,45 +543,59 @@ def find_alerts(bybit, scan=False, prefilter=None):
 
 
 def format_alert(a, bybit):
-    d = [f"+{a['d24']:.0f}% за сутки"]
+    """Тревога/подборка по одной монете: каждый раздел отдельным абзацем со своим значком."""
+    header = (
+        f"🔎 {a['base']} — +{a['d24']:.0f}% за сутки · перегрев {a['score']} из 5 ({heat_label(a['score'])})"
+        + (" · ⚠️ перегрета лонгами" if a.get("long_signal") else "")
+        if a.get("reason") == "scan" else
+        f"🚨 {a['base']} — {heat_label(a['score'])} ({a['score']} из 5), импульс начал ломаться"
+        if a.get("reason") == "heat" else
+        f"🚨 {a['base']} — перегрета лонгами после пампа +{a['d24']:.0f}%, возможен разворот (перегрев {a['score']} из 5)"
+    )
+    sec = [f"{SEP}\n{header}\n{SEP}"]
+
+    price = [f"Цена {fmt_usd(a['price'])}", f"За сутки {fmt_pct(a['d24'])}"]
     if a["d7"] is not None:
-        d.append(f"{fmt_pct(a['d7'])} за 7д")
-    d.append(rsi_note(a["rsi"]))
+        price.append(f"За 7 дней {fmt_pct(a['d7'])}")
+    sec.append("📈 Цена и рост\n" + "\n".join(price))
+
+    ind = [rsi_note(a["rsi"])]
     if a["gap7"] is not None:
-        d.append(f"выше средней за 7д на {a['gap7']:.0f}%")
+        ind.append(f"Цена выше средней за 7 дней на {a['gap7']:.0f}%")
     if a["cap"]:
-        d.append(f"кап. {fmt_usd(a['cap'])}, объём {a['vol'] / a['cap'] * 100:.0f}% от кап.")
+        ind.append(f"Капитализация {fmt_usd(a['cap'])} · объём {a['vol'] / a['cap'] * 100:.0f}% от капитализации")
+    sec.append("📊 Индикаторы\n" + "\n".join(ind))
+
+    marks = "\n".join(("✅ " if ok else "▫️ ") + n for n, ok in a["checks"])
+    sec.append(f"🌡 Перегрев: {a['score']} из 5 — {heat_label(a['score'])}\n{marks}")
+
     turn = []
     if a["off_high"] <= -ALERT_OFF_HIGH:
-        turn.append(f"откат {abs(a['off_high']):.0f}% от максимума суток")
+        turn.append(f"Откат {abs(a['off_high']):.0f}% от максимума суток")
     if a["ch1h"] <= -ALERT_DROP_1H:
         turn.append(f"{fmt_pct(a['ch1h'])} за последний час")
-    marks = " ".join(("✅ " if ok else "▫️ ") + n for n, ok in a["checks"])
-    lines = [
-        (f"🔎 {a['base']} — +{a['d24']:.0f}% за сутки · перегрев {a['score']} из 5 ({heat_label(a['score'])})"
-         + (" · ⚠️ перегрета лонгами" if a.get("long_signal") else "")
-         if a.get("reason") == "scan" else
-         f"🚨 {a['base']} — {heat_label(a['score'])} ({a['score']} из 5), импульс начал ломаться"
-         if a.get("reason") == "heat" else
-         f"🚨 {a['base']} — перегрета лонгами после пампа +{a['d24']:.0f}%, возможен разворот (перегрев {a['score']} из 5)"),
-        f"Цена {fmt_usd(a['price'])} · " + " · ".join(d),
-        ("Разворот: " + ", ".join(turn)) if turn else "Откат от максимума пока небольшой",
-        marks,
-    ]
+    sec.append("📉 Разворот\n" + ("\n".join(turn) if turn else
+                                  f"Пока нет: цена в {abs(a['off_high']):.0f}% от максимума суток, за час {fmt_pct(a['ch1h'])}"))
+
     bl = bybit.describe(a["base"])
     if bl:
-        lines.append(bl)
+        sec.append("🏦 Bybit\n" + "\n".join(x.strip() for x in bl.replace("Bybit: ", "").split(" · ")))
+
     ln = a.get("long_text")
     if ln is None:
         ln = long_note(a["base"])
     if ln:
-        lines.append(ln)
+        main, _, peaks = ln.partition("\n📍")
+        sec.append("👥 Лонгисты\n" + main)
+        if peaks:
+            sec.append("📍" + peaks)
+
     if bybit.perp_symbol(a["base"]):
-        lines.append(trade_plan(a["price"]))
-    lines.append("Это не прогноз: после отката памп иногда продолжается. Решение за вами.")
+        sec.append(trade_plan(a["price"]))
+    sec.append("ℹ️ Это не прогноз: после отката памп иногда продолжается. Решение за вами.")
     if os.getenv("GLOSSARY", "1") != "0":
-        lines.append("\n" + ALERT_GLOSSARY)
-    return "\n".join(lines)
+        sec.append(ALERT_GLOSSARY)
+    return "\n\n".join(sec)
 
 
 def trade_plan(entry):
@@ -593,18 +607,20 @@ def trade_plan(entry):
     liq = entry * (1 + liq_move / 100)
     if TRADE_BALANCE > 0 and TRADE_MARGIN_PCT > 0:
         margin = TRADE_BALANCE * TRADE_MARGIN_PCT / 100
-        base = f"При балансе ${TRADE_BALANCE:,.0f} и {TRADE_MARGIN_PCT:g}% на сделку: маржа ${margin:,.2f}, позиция ${margin * lev:,.2f}"
+        money = [f"Баланс ${TRADE_BALANCE:,.0f}, на сделку {TRADE_MARGIN_PCT:g}%: маржа ${margin:,.2f}, позиция ${margin * lev:,.2f}"]
     else:
         margin = 100.0
-        base = "На каждые $100 маржи: позиция $" + f"{margin * lev:,.0f}"
+        money = [f"На каждые $100 маржи: позиция ${margin * lev:,.0f}"]
     loss, gain = margin * lev * sl / 100, margin * lev * tp / 100
+    money.append(f"Риск до стопа ≈ −${loss:,.2f} · цель ≈ +${gain:,.2f}")
     lines = [
-        f"📐 Расчёт по вашим правилам (шорт, плечо x{lev:g}):",
-        f"Вход ≈ {fmt_usd(entry)} · Стоп {fmt_usd(stop)} (+{sl:g}% цены = −{sl * lev:g}% маржи)"
-        f" · Тейк {fmt_usd(take)} (−{tp:g}% цены = +{tp * lev:g}% маржи)",
-        f"Ликвидация ≈ {fmt_usd(liq)} (+{liq_move:.1f}% цены)"
+        f"📐 Расчёт по вашим правилам (шорт, плечо x{lev:g})",
+        f"▪️ Вход ≈ {fmt_usd(entry)}",
+        f"🛑 Стоп {fmt_usd(stop)} (+{sl:g}% цены = −{sl * lev:g}% маржи)",
+        f"🎯 Тейк {fmt_usd(take)} (−{tp:g}% цены = +{tp * lev:g}% маржи)",
+        f"💥 Ликвидация ≈ {fmt_usd(liq)} (+{liq_move:.1f}% цены)"
         + (" ⚠️ стоп дальше ликвидации!" if sl >= liq_move else " — стоп сработает раньше"),
-        f"{base} · риск до стопа ≈ −${loss:,.2f} · цель ≈ +${gain:,.2f}",
+        *money,
         "Комиссии и проскальзывание не учтены; на резком движении стоп может исполниться хуже.",
     ]
     return "\n".join(lines)
@@ -1371,7 +1387,14 @@ def _long_text(base, lp, prof):
             if peak_signal:
                 peak_line += " Сейчас лонгистов столько же, сколько бывало на этих пиках."
         if x["signal"] or peak_signal:
-            return "⚠️ " + head[2:] + " → монета перегрета лонгами, возможен разворот вниз." + peak_line, True
+            why = []
+            if x["signal"]:
+                why.append("при такой доле лонгистов эта монета заметно чаще разворачивалась вниз")
+            if peak_signal:
+                why.append("лонгистов сейчас столько же, сколько было на её прошлых пиках перед падением")
+            tail = "" if x["signal"] else " — сама по себе такая доля разворот не предсказывала"
+            return ("⚠️ " + head[2:] + tail + ".\n⚠️ Перегрета лонгами, возможен разворот вниз: " + "; ".join(why) + "."
+                    + peak_line), True
         return head + " — разворот при такой доле не чаще обычного." + peak_line, False
     stats = lsr_stats()
     if not stats:
@@ -1449,6 +1472,11 @@ if __name__ == "__main__":
                 import time
                 time.sleep(max(0, min((60 - now.minute) * 60 - now.second, 600)))
             send(msg)
+            if os.getenv("SCAN_WITH_SUMMARY", "1") != "0":
+                try:
+                    run_scan(int(os.getenv("SCAN_COUNT", "3")), float(os.getenv("SCAN_MIN_GAIN", "15")))
+                except Exception as e:
+                    print(f"[scan] ошибка: {e}", file=sys.stderr)
             save_last_summary("asia" if kind == "asia" else f"h{(datetime.now(TZ) + timedelta(minutes=3)).hour}", msg)
             print("Сводка отправлена." if kind == "regular" else "Сводка после азиатской сессии отправлена.")
     else:

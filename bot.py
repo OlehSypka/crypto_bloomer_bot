@@ -1165,6 +1165,19 @@ def send(text, targets=None):
             print(f"[telegram] не удалось отправить в {chat_id}: {e}", file=sys.stderr)
 
 
+def run_analysis_once():
+    """Разовый анализ «доля лонгистов → разворот после пампа» (версия в ключе, чтобы перезапустить — сменить)."""
+    ver = os.getenv("ANALYSIS_VERSION", "v1")
+    store = storage()
+    if store is None or ver == "off" or not store.set(f"analysis:{ver}", "1", nx=True, ex=30 * 24 * 3600):
+        return
+    try:
+        import analysis
+        analysis.run(get_json)
+    except Exception as e:
+        print(f"[analysis] ошибка: {e}", file=sys.stderr)
+
+
 def asia_close_hour():
     """Час (по местному времени), когда закрывается биржа Гонконга, 16:00 HKT — конец азиатской сессии.
     Зимой это 9:00 по Берлину, летом 10:00: переход на летнее время учитывается сам."""
@@ -1205,6 +1218,7 @@ if __name__ == "__main__":
             print(f"[alerts] ошибка: {e}", file=sys.stderr)
 
     kind = should_run()
+    run_analysis_once()
     if kind:
         store = storage()
         slot = f"summary:{datetime.now(TZ) + timedelta(minutes=3):%Y-%m-%d-%H}"

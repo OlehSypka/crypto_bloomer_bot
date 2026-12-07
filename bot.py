@@ -212,24 +212,33 @@ def build_message():
         # Лидеры роста среди топ-250 по капитализации (отсекаем совсем мелкие монеты,
         # где «рост» часто бывает накачкой без ликвидности)
         stable = {"usdt", "usdc", "dai", "fdusd", "tusd", "usde", "pyusd", "usds"}
-        movers = [
+        liquid = [
             c for c in coins
-            if (c.get("price_change_percentage_24h_in_currency") or 0) > 0
+            if c.get("price_change_percentage_24h_in_currency") is not None
             and c["symbol"].lower() not in stable
             and (c.get("total_volume") or 0) >= 10_000_000
         ]
-        movers.sort(key=lambda c: c["price_change_percentage_24h_in_currency"], reverse=True)
-        top = movers[:5]
-        if top:
-            g = ["🚀 Сильнее всех выросли за 24ч (топ-250, объём от $10 млн):"]
-            for c in top:
-                g.append(
-                    f"• {c['symbol'].upper()} ({c['name']}): {fmt_pct(c['price_change_percentage_24h_in_currency'])},"
-                    f" цена {fmt_usd(c['current_price'])}, кап. {fmt_usd(c.get('market_cap'))}"
-                )
-            g.append("Резкий рост за сутки часто сменяется таким же резким падением.")
-            parts.append("\n".join(g))
-            market_lines += g[1:-1]
+        liquid.sort(key=lambda c: c["price_change_percentage_24h_in_currency"], reverse=True)
+        gainers = [c for c in liquid if c["price_change_percentage_24h_in_currency"] > 0][:5]
+        losers = [c for c in reversed(liquid) if c["price_change_percentage_24h_in_currency"] < 0][:5]
+
+        def coin_line(c):
+            return (
+                f"• {c['symbol'].upper()} ({c['name']}): {fmt_pct(c['price_change_percentage_24h_in_currency'])},"
+                f" цена {fmt_usd(c['current_price'])}, кап. {fmt_usd(c.get('market_cap'))}"
+            )
+
+        for title, group in (
+            ("🚀 Сильнее всех выросли за 24ч (топ-250, объём от $10 млн):", gainers),
+            ("📉 Сильнее всех упали за 24ч (топ-250, объём от $10 млн):", losers),
+        ):
+            if group:
+                g = [title] + [coin_line(c) for c in group]
+                parts.append("\n".join(g))
+                market_lines += g
+        if gainers or losers:
+            parts.append("Резкие движения за сутки часто разворачиваются: после взлёта бывает такое же падение, "
+                         "а падение может продолжиться.")
     except Exception as e:
         print(f"[coingecko] {e}", file=sys.stderr)
         parts.append("Крипта: данные CoinGecko сейчас недоступны.")

@@ -17,6 +17,7 @@
 """
 
 import json
+import math
 import os
 import re
 import sys
@@ -633,7 +634,7 @@ RSI (0–100) — насколько резко цена шла вверх ил�
 • выше +0.05% — почти все в лонг, перекос в рост (часто бывает перед резким сбросом);
 • около +0.01% — обычный;
 • ниже 0 — больше шортов; ниже −0.05% — возможен «шорт-сквиз», резкий скачок вверх.
-Лонгисты — какая доля аккаунтов на Bybit сейчас ставит на рост этой монеты (считаются люди, а не деньги). Раз в неделю бот проверяет на истории за ~2,5 месяца, при какой доле лонгистов монеты после пампа чаще разворачивались вниз. «⚠️ Возможен разворот» появляется, только если при такой доле развороты были заметно чаще среднего; иначе доля показывается просто для информации.
+Лонгисты — какая доля аккаунтов на Bybit сейчас ставит на рост этой монеты (считаются люди, а не деньги). Для каждой монеты бот смотрит её собственную историю за ~83 дня: делит её на три части — мало, обычно и много лонгистов — и считает, как часто после этого цена через сутки была ниже. «Обычно 48–61%» — средняя треть для этой монеты. «⚠️ Перегрета лонгами, возможен разворот» появляется, только если при такой доле лонгистов эта монета разворачивалась вниз заметно чаще своего среднего (минимум на 10 п.п. и не случайно); иначе доля показывается для информации.
 Открытый интерес — сколько денег сейчас стоит во фьючерсах на монету. Быстрый рост (+30% за сутки и больше) — рост держится на ставках с плечом.
 
 Индекс страха и жадности (0–100) — «температура» всего рынка: 0–25 крайний страх (паника), 75–100 крайняя жадность (эйфория).
@@ -1215,9 +1216,70 @@ def current_long(base):
     return None
 
 
+def coin_long_profile(base):
+    """История конкретной монеты за ~83 дня (4-часовые данные Bybit): при какой доле лонгистов
+    цена через сутки чаще оказывалась ниже. Делим её историю на трети по доле лонгистов."""
+    for prefix in ("", "1000", "10000", "1000000"):
+        sym = f"{prefix}{base}USDT"
+        try:
+            ar = get_json(f"{BYBIT}/v5/market/account-ratio?category=linear&symbol={sym}&period=4h&limit=500")["result"]["list"]
+            if not ar:
+                continue
+            kl = get_json(f"{BYBIT}/v5/market/kline?category=linear&symbol={sym}&interval=240&limit=520")["result"]["list"]
+        except Exception:
+            continue
+        closes = {int(k[0]): float(k[4]) for k in kl}
+        times = sorted(closes)
+        pos = {t: i for i, t in enumerate(times)}
+        pairs = []
+        for a in ar:
+            t, lp = int(a["timestamp"]), float(a["buyRatio"]) * 100
+            i = pos.get(t)
+            if i is not None and i + 6 < len(times) and closes[t]:
+                pairs.append((lp, closes[times[i + 6]] / closes[t] - 1))
+        if len(pairs) < 90:
+            return None
+        longs = sorted(p[0] for p in pairs)
+        q1, q2 = longs[len(longs) // 3], longs[2 * len(longs) // 3]
+        base_rev = sum(r < 0 for _, r in pairs) / len(pairs)
+        thirds = {
+            "low": [r for lp, r in pairs if lp < q1],
+            "mid": [r for lp, r in pairs if q1 <= lp < q2],
+            "high": [r for lp, r in pairs if lp >= q2],
+        }
+        out = {"q1": q1, "q2": q2, "base_rev": base_rev * 100, "days": len(pairs) * 4 / 24}
+        for k, rows in thirds.items():
+            n = len(rows)
+            rev = sum(r < 0 for r in rows) / n if n else 0
+            n_eff = n / 6  # соседние 4-часовые точки перекрываются по 24-часовому окну
+            z = (rev - base_rev) / math.sqrt(base_rev * (1 - base_rev) / n_eff) if n and 0 < base_rev < 1 else 0
+            out[k] = {"n": n, "rev": rev * 100, "z": z,
+                      "signal": n_eff >= 20 and (rev - base_rev) * 100 >= 10 and z >= 2}
+        return out
+    return None
+
+
 def long_note(base):
-    """Строка про лонгистов с историей разворотов при такой доле."""
+    """Строка про лонгистов: сначала по истории самой монеты, если её мало — по всем пампам Bybit."""
     lp = current_long(base)
+    if lp is None:
+        return ""
+    try:
+        prof = coin_long_profile(base)
+    except Exception as e:
+        print(f"[long] профиль {base}: {e}", file=sys.stderr)
+        prof = None
+    if prof:
+        part = "low" if lp < prof["q1"] else "mid" if lp < prof["q2"] else "high"
+        x = prof[part]
+        rng = {"low": f"меньше {prof['q1']:.0f}%", "mid": f"{prof['q1']:.0f}–{prof['q2']:.0f}%",
+               "high": f"больше {prof['q2']:.0f}%"}[part]
+        head = (f"👥 Лонгистов {lp:.0f}% аккаунтов (у {base} обычно {prof['q1']:.0f}–{prof['q2']:.0f}%). "
+                f"За ~{prof['days']:.0f} дн., когда лонгистов было {rng}, цена через сутки была ниже "
+                f"в {x['rev']:.0f}% случаев против {prof['base_rev']:.0f}% в среднем по этой монете")
+        if x["signal"]:
+            return "⚠️ " + head[2:] + " → монета перегрета лонгами, возможен разворот вниз."
+        return head + " — разворот при такой доле не чаще обычного."
     if lp is None:
         return ""
     stats = lsr_stats()

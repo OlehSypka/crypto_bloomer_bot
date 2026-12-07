@@ -958,8 +958,22 @@ def process_updates():
     if not updates:
         return
     subs = read_subscribers()
-    changed, welcome = False, []
+    changed, welcome, channels = False, [], []
     for u in updates:
+        mcm = u.get("my_chat_member")
+        if mcm and mcm["chat"].get("type") in ("channel", "group", "supergroup"):
+            # бота сделали админом канала/группы — публикуем туда; убрали — перестаём
+            ch, status = mcm["chat"], mcm.get("new_chat_member", {}).get("status")
+            cid, title = str(ch["id"]), "канал «" + ch.get("title", "") + "»"
+            if status in ("administrator", "member") and cid not in subs:
+                subs[cid] = title
+                changed = True
+                channels.append(cid)
+            elif status in ("left", "kicked") and cid in subs:
+                subs.pop(cid)
+                changed = True
+                send(f"Бота убрали из: {title}. Туда больше ничего не публикуется.", [own])
+            continue
         msg = u.get("message") or u.get("edited_message")
         if not msg or "text" not in msg:
             continue
@@ -1000,6 +1014,10 @@ def process_updates():
     tg("getUpdates", {"offset": updates[-1]["update_id"] + 1, "limit": 1, "timeout": 0})
     if changed:
         write_subscribers(subs)
+    for cid in channels:
+        n = send_catch_up(cid)
+        send(f"📢 Бот добавлен в {subs[cid]} — сводки и тревоги теперь публикуются и там"
+             + (f" (уже выложил последних сводок: {n})." if n else "."), [own])
     for cid in welcome:
         send("✅ Вас добавили! Сводки приходят в 9:00 (по будням), 15:00 и 18:00 по Берлину, "
              "тревоги — в любое время. Отписаться: /stop", [cid])

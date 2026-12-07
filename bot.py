@@ -1193,7 +1193,7 @@ def refresh_lsr_stats():
     if store is None or os.getenv("LSR_ANALYSIS", "1") == "0":
         return
     try:
-        if store.exists("lsr:stats:v2") or not store.set("lsr:lock", "1", nx=True, ex=2 * 3600):
+        if store.exists("lsr:stats:v2") or not store.set("lsr:lock:v2", "1", nx=True, ex=2 * 3600):
             return
         import analysis
         samples, days = analysis.collect(get_json, pump_min=ALERT_PREFILTER)

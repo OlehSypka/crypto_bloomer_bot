@@ -854,21 +854,44 @@ def tg(method, payload):
     return post_json(f"https://api.telegram.org/bot{token}/{method}", payload, timeout=30)
 
 
-def resolve_chat_id():
-    cid = os.getenv("TELEGRAM_CHAT_ID")
-    if cid:
-        return cid
+def chat_ids():
+    """Получатели из TELEGRAM_CHAT_ID (можно несколько через запятую)."""
+    return [c.strip() for c in os.getenv("TELEGRAM_CHAT_ID", "").split(",") if c.strip()]
+
+
+def log_new_chats():
+    """Пишет в лог тех, кто написал боту, но ещё не добавлен в TELEGRAM_CHAT_ID (например, друзей)."""
+    try:
+        known = set(chat_ids())
+        seen = {}
+        for u in tg("getUpdates", {"limit": 100}).get("result", []):
+            msg = u.get("message") or u.get("edited_message")
+            if msg and str(msg["chat"]["id"]) not in known:
+                ch = msg["chat"]
+                name = " ".join(x for x in (ch.get("first_name"), ch.get("last_name")) if x)
+                seen[ch["id"]] = name + (f" @{ch['username']}" if ch.get("username") else "")
+        for cid, name in seen.items():
+            print(f"[telegram] новый собеседник: chat id {cid} — {name}. Чтобы он получал сообщения, "
+                  f"добавьте id в TELEGRAM_CHAT_ID через запятую.")
+    except Exception as e:
+        print(f"[telegram] getUpdates: {e}", file=sys.stderr)
+
+
+def resolve_chat_ids():
+    ids = chat_ids()
+    if ids:
+        return ids
     upd = tg("getUpdates", {"limit": 100}).get("result", [])
     for u in reversed(upd):
         msg = u.get("message") or u.get("edited_message")
         if msg:
             print(f"[telegram] chat id = {msg['chat']['id']} (добавьте его в TELEGRAM_CHAT_ID)")
-            return msg["chat"]["id"]
+            return [msg["chat"]["id"]]
     sys.exit("Не знаю, куда отправлять: напишите боту любое сообщение или задайте TELEGRAM_CHAT_ID.")
 
 
 def send(text):
-    chat_id = resolve_chat_id()
+    targets = resolve_chat_ids()
     # Ограничение Telegram — 4096 символов на сообщение
     chunks, buf = [], ""
     for block in text.split("\n\n"):
@@ -878,8 +901,12 @@ def send(text):
         buf = f"{buf}\n\n{block}" if buf else block
     if buf:
         chunks.append(buf)
-    for c in chunks:
-        tg("sendMessage", {"chat_id": chat_id, "text": c[:4096], "disable_web_page_preview": True})
+    for chat_id in targets:
+        try:
+            for c in chunks:
+                tg("sendMessage", {"chat_id": chat_id, "text": c[:4096], "disable_web_page_preview": True})
+        except Exception as e:  # один получатель (например, заблокировал бота) не мешает остальным
+            print(f"[telegram] не удалось отправить в {chat_id}: {e}", file=sys.stderr)
 
 
 def asia_close_hour():
@@ -894,7 +921,7 @@ def should_run():
     Сводка уходит в первые 15 минут нужного часа (задача запускается каждые 15 минут)."""
     if os.getenv("FORCE_RUN") == "1":
         return "asia" if os.getenv("FORCE_ASIA") == "1" else "regular"
-    now = datetime.now(TZ)
+    now = datetime.now(TZ) + timedelta(minutes=3)  # запуск в :58 собирает сводку к началу следующего часа
     if now.minute >= 15:
         return None
     if os.getenv("ASIA_SUMMARY", "1") != "0" and now.weekday() < 5 and now.hour == asia_close_hour():
@@ -913,6 +940,8 @@ if __name__ == "__main__":
     if not os.getenv("TELEGRAM_BOT_TOKEN", "").strip():
         sys.exit("Не задан TELEGRAM_BOT_TOKEN: добавьте токен бота в Render → Environment.")
 
+    log_new_chats()
+
     if os.getenv("ALERTS", "1") != "0":
         try:
             run_alerts()
@@ -922,11 +951,17 @@ if __name__ == "__main__":
     kind = should_run()
     if kind:
         store = storage()
-        slot = f"summary:{datetime.now(TZ):%Y-%m-%d-%H}"
+        slot = f"summary:{datetime.now(TZ) + timedelta(minutes=3):%Y-%m-%d-%H}"
         if store is not None and os.getenv("FORCE_RUN") != "1" and not store.set(slot, "1", nx=True, ex=6 * 3600):
             print("Сводка за этот час уже отправлена.")
         else:
-            send(build_message(asia=(kind == "asia")))
+            msg = build_message(asia=(kind == "asia"))
+            # если собрали заранее (запуск в :58) — ждём ровно начала часа
+            now = datetime.now(TZ)
+            if now.minute >= 50:
+                import time
+                time.sleep(max(0, min((60 - now.minute) * 60 - now.second, 600)))
+            send(msg)
             print("Сводка отправлена." if kind == "regular" else "Сводка после азиатской сессии отправлена.")
     else:
         print(f"Сейчас {datetime.now(TZ):%H:%M} по {TZ.key} — не время сводки.")

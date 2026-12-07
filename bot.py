@@ -610,9 +610,31 @@ def summarize_with_claude(news, market_text, hot_symbols=(), announcements=()):
 
 # ---------- сборка сообщения ----------
 
-def build_message():
+def asia_session_change():
+    """Изменение BTC и ETH за азиатскую сессию: от открытия Токио (00:00 UTC) до сейчас, по данным Bybit."""
+    start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    out = []
+    for sym, label in (("BTCUSDT", "BTC"), ("ETHUSDT", "ETH")):
+        try:
+            rows = get_json(f"{BYBIT}/v5/market/kline?category=linear&symbol={sym}&interval=60"
+                            f"&start={int(start.timestamp() * 1000)}&limit=24")["result"]["list"]
+            rows = sorted(rows, key=lambda r: int(r[0]))
+            open_, last = float(rows[0][1]), float(rows[-1][4])
+            out.append(f"{label} {fmt_pct((last / open_ - 1) * 100)}")
+        except Exception as e:
+            print(f"[asia] {sym}: {e}", file=sys.stderr)
+    return out
+
+
+def build_message(asia=False):
     now = datetime.now(TZ)
-    parts = [f"📊 Крипто-сводка · {now:%d.%m.%Y %H:%M}"]
+    if asia:
+        parts = [f"🌏 Сводка после азиатской сессии · {now:%d.%m.%Y %H:%M}"]
+        ch = asia_session_change()
+        if ch:
+            parts.append("За азиатскую сессию (с открытия Токио): " + ", ".join(ch))
+    else:
+        parts = [f"📊 Крипто-сводка · {now:%d.%m.%Y %H:%M}"]
     market_lines = []
     hot_symbols = []
     try:
@@ -825,13 +847,25 @@ def send(text):
         tg("sendMessage", {"chat_id": chat_id, "text": c[:4096], "disable_web_page_preview": True})
 
 
+def asia_close_hour():
+    """Час (по местному времени), когда закрывается биржа Гонконга, 16:00 HKT — конец азиатской сессии.
+    Зимой это 9:00 по Берлину, летом 10:00: переход на летнее время учитывается сам."""
+    hk = datetime.now(ZoneInfo("Asia/Hong_Kong")).replace(hour=16, minute=0, second=0, microsecond=0)
+    return hk.astimezone(TZ).hour
+
+
 def should_run():
-    """Сводка — в первые 15 минут часов из SEND_HOURS (задача запускается каждые 15 минут)."""
+    """Какую сводку отправлять сейчас: None, "regular" или "asia".
+    Сводка уходит в первые 15 минут нужного часа (задача запускается каждые 15 минут)."""
     if os.getenv("FORCE_RUN") == "1":
-        return True
-    hours = {int(h) for h in os.getenv("SEND_HOURS", "15,18").split(",") if h.strip()}
+        return "asia" if os.getenv("FORCE_ASIA") == "1" else "regular"
     now = datetime.now(TZ)
-    return now.hour in hours and now.minute < 15
+    if now.minute >= 15:
+        return None
+    if os.getenv("ASIA_SUMMARY", "1") != "0" and now.weekday() < 5 and now.hour == asia_close_hour():
+        return "asia"
+    hours = {int(h) for h in os.getenv("SEND_HOURS", "15,18").split(",") if h.strip()}
+    return "regular" if now.hour in hours else None
 
 
 if __name__ == "__main__":
@@ -850,13 +884,14 @@ if __name__ == "__main__":
         except Exception as e:
             print(f"[alerts] ошибка: {e}", file=sys.stderr)
 
-    if should_run():
+    kind = should_run()
+    if kind:
         store = storage()
         slot = f"summary:{datetime.now(TZ):%Y-%m-%d-%H}"
         if store is not None and os.getenv("FORCE_RUN") != "1" and not store.set(slot, "1", nx=True, ex=6 * 3600):
             print("Сводка за этот час уже отправлена.")
         else:
-            send(build_message())
-            print("Сводка отправлена.")
+            send(build_message(asia=(kind == "asia")))
+            print("Сводка отправлена." if kind == "regular" else "Сводка после азиатской сессии отправлена.")
     else:
         print(f"Сейчас {datetime.now(TZ):%H:%M} по {TZ.key} — не время сводки.")

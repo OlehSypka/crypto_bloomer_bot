@@ -80,14 +80,32 @@ def fmt_pct(x):
     return "—" if x is None else f"{x:+.1f}%"
 
 
-def crypto_market():
-    """Топ-250 монет по капитализации одним запросом к CoinGecko."""
-    url = (
-        "https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd"
-        "&order=market_cap_desc&per_page=250&page=1"
-        "&price_change_percentage=24h,7d"
-    )
-    return get_json(url)
+def crypto_market(pages=4):
+    """Топ-1000 монет по капитализации (4 страницы по 250) с CoinGecko."""
+    import time
+    coins = []
+    for page in range(1, pages + 1):
+        url = (
+            "https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd"
+            f"&order=market_cap_desc&per_page=250&page={page}"
+            "&price_change_percentage=24h,7d"
+        )
+        try:
+            coins += get_json(url)
+        except Exception as e:
+            if page == 1:
+                raise
+            print(f"[coingecko] страница {page}: {e}", file=sys.stderr)
+        time.sleep(3)  # бесплатный API CoinGecko ограничивает частоту запросов
+    return coins
+
+
+# Фильтр «малая капитализация + сильный рост» (можно поменять через переменные окружения)
+PUMP_MIN_GAIN = float(os.getenv("PUMP_MIN_GAIN", "20"))          # рост за 24ч, %
+PUMP_MAX_CAP = float(os.getenv("PUMP_MAX_CAP", "300000000"))      # капитализация до $300 млн
+PUMP_MIN_CAP = float(os.getenv("PUMP_MIN_CAP", "5000000"))        # и от $5 млн
+PUMP_MIN_VOLUME = float(os.getenv("PUMP_MIN_VOLUME", "1000000"))  # объём от $1 млн
+PUMP_COUNT = int(os.getenv("PUMP_COUNT", "7"))
 
 
 def global_market():
@@ -212,33 +230,36 @@ def build_message():
         # Лидеры роста среди топ-250 по капитализации (отсекаем совсем мелкие монеты,
         # где «рост» часто бывает накачкой без ликвидности)
         stable = {"usdt", "usdc", "dai", "fdusd", "tusd", "usde", "pyusd", "usds"}
-        liquid = [
+        pumps = [
             c for c in coins
-            if c.get("price_change_percentage_24h_in_currency") is not None
+            if (c.get("price_change_percentage_24h_in_currency") or 0) >= PUMP_MIN_GAIN
             and c["symbol"].lower() not in stable
-            and (c.get("total_volume") or 0) >= 10_000_000
+            and PUMP_MIN_CAP <= (c.get("market_cap") or 0) <= PUMP_MAX_CAP
+            and (c.get("total_volume") or 0) >= PUMP_MIN_VOLUME
         ]
-        liquid.sort(key=lambda c: c["price_change_percentage_24h_in_currency"], reverse=True)
-        gainers = [c for c in liquid if c["price_change_percentage_24h_in_currency"] > 0][:5]
-        losers = [c for c in reversed(liquid) if c["price_change_percentage_24h_in_currency"] < 0][:5]
+        pumps.sort(key=lambda c: c["price_change_percentage_24h_in_currency"], reverse=True)
+        pumps = pumps[:PUMP_COUNT]
 
-        def coin_line(c):
-            return (
-                f"• {c['symbol'].upper()} ({c['name']}): {fmt_pct(c['price_change_percentage_24h_in_currency'])},"
-                f" цена {fmt_usd(c['current_price'])}, кап. {fmt_usd(c.get('market_cap'))}"
-            )
-
-        for title, group in (
-            ("🚀 Сильнее всех выросли за 24ч (топ-250, объём от $10 млн):", gainers),
-            ("📉 Сильнее всех упали за 24ч (топ-250, объём от $10 млн):", losers),
-        ):
-            if group:
-                g = [title] + [coin_line(c) for c in group]
-                parts.append("\n".join(g))
-                market_lines += g
-        if gainers or losers:
-            parts.append("Резкие движения за сутки часто разворачиваются: после взлёта бывает такое же падение, "
-                         "а падение может продолжиться.")
+        title = (f"🚀 Малая капитализация, сильный рост за 24ч"
+                 f" (от +{PUMP_MIN_GAIN:.0f}%, кап. до {fmt_usd(PUMP_MAX_CAP)}, объём от {fmt_usd(PUMP_MIN_VOLUME)}):")
+        if pumps:
+            g = [title]
+            for c in pumps:
+                cap = c.get("market_cap") or 0
+                vol = c.get("total_volume") or 0
+                ratio = vol / cap * 100 if cap else None
+                g.append(
+                    f"• {c['symbol'].upper()} ({c['name']}): 24ч {fmt_pct(c['price_change_percentage_24h_in_currency'])},"
+                    f" 7д {fmt_pct(c.get('price_change_percentage_7d_in_currency'))},"
+                    f" цена {fmt_usd(c['current_price'])}, кап. {fmt_usd(cap)},"
+                    f" объём {fmt_usd(vol)}" + (f" ({ratio:.0f}% от кап.)" if ratio is not None else "")
+                )
+            g.append("Объём больше половины капитализации — признак ажиотажной торговли. "
+                     "После таких взлётов цена часто откатывает, но когда и насколько — заранее не знает никто.")
+            parts.append("\n".join(g))
+            market_lines += g[:-1]
+        else:
+            parts.append(title + "\nСегодня таких монет нет.")
     except Exception as e:
         print(f"[coingecko] {e}", file=sys.stderr)
         parts.append("Крипта: данные CoinGecko сейчас недоступны.")

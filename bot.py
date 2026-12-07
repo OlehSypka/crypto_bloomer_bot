@@ -127,6 +127,116 @@ PUMP_MIN_VOLUME = float(os.getenv("PUMP_MIN_VOLUME", "1000000"))  # объём �
 PUMP_COUNT = int(os.getenv("PUMP_COUNT", "7"))
 
 
+def daily_closes(coin_id, days=30):
+    """Дневные цены монеты за последние N дней (последняя точка — текущая цена)."""
+    import time
+    url = (f"https://api.coingecko.com/api/v3/coins/{urllib.parse.quote(coin_id)}/market_chart"
+           f"?vs_currency=usd&days={days}&interval=daily")
+    try:
+        prices = [p[1] for p in get_json(url).get("prices", []) if p and p[1] is not None]
+    except Exception as e:
+        print(f"[history] {coin_id}: {e}", file=sys.stderr)
+        prices = []
+    time.sleep(2.5)  # бережём лимит запросов CoinGecko
+    return prices
+
+
+def rsi(closes, n=14):
+    """RSI по Уайлдеру: 0–100, выше 70 — перекупленность, ниже 30 — перепроданность."""
+    if len(closes) < n + 1:
+        return None
+    diffs = [b - a for a, b in zip(closes, closes[1:])]
+    gains = [max(d, 0) for d in diffs]
+    losses = [max(-d, 0) for d in diffs]
+    avg_g = sum(gains[:n]) / n
+    avg_l = sum(losses[:n]) / n
+    for g, l in zip(gains[n:], losses[n:]):
+        avg_g = (avg_g * (n - 1) + g) / n
+        avg_l = (avg_l * (n - 1) + l) / n
+    if avg_l == 0:
+        return 100.0
+    return 100 - 100 / (1 + avg_g / avg_l)
+
+
+def indicators(coin):
+    """RSI(14), отрыв цены от средней за 7 дней (%), тренд относительно средней за 30 дней."""
+    closes = daily_closes(coin["id"])
+    price = coin.get("current_price") or (closes[-1] if closes else None)
+    r = rsi(closes)
+    sma7 = sum(closes[-7:]) / 7 if len(closes) >= 7 else None
+    sma30 = sum(closes[-30:]) / len(closes[-30:]) if len(closes) >= 20 else None
+    gap7 = (price / sma7 - 1) * 100 if price and sma7 else None
+    gap30 = (price / sma30 - 1) * 100 if price and sma30 else None
+    return {"rsi": r, "gap7": gap7, "gap30": gap30}
+
+
+# Признаки перегрева (пороги можно поменять через переменные окружения)
+HOT_GAIN_24H = float(os.getenv("HOT_GAIN_24H", "50"))    # рост за сутки, %
+HOT_GAIN_7D = float(os.getenv("HOT_GAIN_7D", "100"))     # или рост за неделю, %
+HOT_RSI = float(os.getenv("HOT_RSI", "80"))
+HOT_GAP7 = float(os.getenv("HOT_GAP7", "50"))            # цена выше средней за 7д на, %
+HOT_VOL_CAP = float(os.getenv("HOT_VOL_CAP", "100"))     # объём от капитализации, %
+HOT_SMALL_CAP = PUMP_MAX_CAP
+
+
+def heat_score(c, ind):
+    d24 = c.get("price_change_percentage_24h_in_currency") or 0
+    d7 = c.get("price_change_percentage_7d_in_currency") or 0
+    cap = c.get("market_cap") or 0
+    vol = c.get("total_volume") or 0
+    checks = [
+        ("рост", d24 >= HOT_GAIN_24H or d7 >= HOT_GAIN_7D),
+        ("RSI", ind["rsi"] is not None and ind["rsi"] >= HOT_RSI),
+        ("отрыв от средней", ind["gap7"] is not None and ind["gap7"] >= HOT_GAP7),
+        ("объём", cap > 0 and vol / cap * 100 >= HOT_VOL_CAP),
+        ("малая кап.", 0 < cap <= HOT_SMALL_CAP),
+    ]
+    return sum(ok for _, ok in checks), checks
+
+
+def heat_label(score):
+    return {5: "сильный перегрев", 4: "сильный перегрев", 3: "заметный перегрев",
+            2: "слабый перегрев"}.get(score, "перегрева почти нет")
+
+
+def rsi_note(r):
+    if r is None:
+        return "RSI — (мало истории)"
+    if r >= 80:
+        return f"RSI {r:.0f} (сильная перекупленность)"
+    if r >= 70:
+        return f"RSI {r:.0f} (перекупленность)"
+    if r <= 30:
+        return f"RSI {r:.0f} (перепроданность)"
+    return f"RSI {r:.0f}"
+
+
+def trending_ids():
+    """Монеты, которые сейчас чаще всего ищут на CoinGecko (признак растущего внимания)."""
+    try:
+        return {c["item"]["id"] for c in get_json("https://api.coingecko.com/api/v3/search/trending").get("coins", [])}
+    except Exception as e:
+        print(f"[trending] {e}", file=sys.stderr)
+        return set()
+
+
+def momentum_note(c, trending):
+    """Идёт ли ещё импульс: где цена относительно максимума суток и растёт ли внимание."""
+    notes = []
+    price, high = c.get("current_price"), c.get("high_24h")
+    if price and high:
+        off = (price / high - 1) * 100
+        if off >= -5:
+            notes.append("цена у максимума суток, импульс пока не сломан")
+        elif off <= -15:
+            notes.append(f"уже откатила на {abs(off):.0f}% от максимума суток")
+        else:
+            notes.append(f"на {abs(off):.0f}% ниже максимума суток")
+    if c.get("id") in trending:
+        notes.append("🔥 в трендах поиска CoinGecko, внимание к монете растёт")
+    return "   Импульс: " + "; ".join(notes) if notes else ""
+
+
 def global_market():
     return get_json("https://api.coingecko.com/api/v3/global")["data"]
 
@@ -239,9 +349,15 @@ def build_message():
         for cid, label in (("bitcoin", "BTC"), ("ethereum", "ETH")):
             c = by_id.get(cid)
             if c:
+                ind = indicators(c)
+                trend = ""
+                if ind["gap30"] is not None:
+                    trend = (" | выше средней за 30д" if ind["gap30"] >= 0 else " | ниже средней за 30д") \
+                            + f" ({fmt_pct(ind['gap30'])})"
                 lines.append(
                     f"{label}: {fmt_usd(c['current_price'])} | 24ч {fmt_pct(c.get('price_change_percentage_24h_in_currency'))}"
                     f" | 7д {fmt_pct(c.get('price_change_percentage_7d_in_currency'))} | кап. {fmt_usd(c.get('market_cap'))}"
+                    f"\n   {rsi_note(ind['rsi'])}{trend}"
                 )
         parts.append("\n".join(lines))
         market_lines += lines
@@ -259,24 +375,42 @@ def build_message():
         pumps.sort(key=lambda c: c["price_change_percentage_24h_in_currency"], reverse=True)
         pumps = pumps[:PUMP_COUNT]
 
-        title = (f"🚀 Малая капитализация, сильный рост за 24ч"
-                 f" (от +{PUMP_MIN_GAIN:.0f}%, кап. до {fmt_usd(PUMP_MAX_CAP)}, объём от {fmt_usd(PUMP_MIN_VOLUME)}):")
+        title = (f"🌡 Признаки перегрева — малая капитализация, рост за 24ч от +{PUMP_MIN_GAIN:.0f}%"
+                 f" (чем больше ✅, тем горячее):")
         if pumps:
-            g = [title]
+            rows = []
             for c in pumps:
+                ind = indicators(c)
+                score, checks = heat_score(c, ind)
+                rows.append((score, c, ind, checks))
+            rows.sort(key=lambda r: (r[0], r[1]["price_change_percentage_24h_in_currency"]), reverse=True)
+
+            trending = trending_ids()
+            g = [title]
+            for score, c, ind, checks in rows:
                 cap = c.get("market_cap") or 0
                 vol = c.get("total_volume") or 0
                 ratio = vol / cap * 100 if cap else None
+                details = [
+                    f"24ч {fmt_pct(c['price_change_percentage_24h_in_currency'])},"
+                    f" 7д {fmt_pct(c.get('price_change_percentage_7d_in_currency'))}",
+                    rsi_note(ind["rsi"]),
+                ]
+                if ind["gap7"] is not None:
+                    details.append(f"цена {'выше' if ind['gap7'] >= 0 else 'ниже'} средней за 7д на {abs(ind['gap7']):.0f}%")
+                if ratio is not None:
+                    details.append(f"объём {ratio:.0f}% от кап.")
+                details.append(f"кап. {fmt_usd(cap)}, цена {fmt_usd(c['current_price'])}")
+                marks = " ".join(("✅ " if ok else "▫️ ") + name for name, ok in checks)
                 g.append(
-                    f"• {c['symbol'].upper()} ({c['name']}): 24ч {fmt_pct(c['price_change_percentage_24h_in_currency'])},"
-                    f" 7д {fmt_pct(c.get('price_change_percentage_7d_in_currency'))},"
-                    f" цена {fmt_usd(c['current_price'])}, кап. {fmt_usd(cap)},"
-                    f" объём {fmt_usd(vol)}" + (f" ({ratio:.0f}% от кап.)" if ratio is not None else "")
+                    f"• {c['symbol'].upper()} ({c['name']}): " + " · ".join(details)
+                    + f"\n   {marks} → {score} из 5, {heat_label(score)}"
+                    + (f"\n{momentum_note(c, trending)}" if momentum_note(c, trending) else "")
                 )
-            g.append("Объём больше половины капитализации — признак ажиотажной торговли. "
-                     "После таких взлётов цена часто откатывает, но когда и насколько — заранее не знает никто.")
-            parts.append("\n".join(g))
-            market_lines += g[:-1]
+            g.append("Перегрев значит, что риск отката выше обычного, но не говорит, когда и будет ли он. "
+                     "Перегретая монета может ещё вырасти, прежде чем развернуться.")
+            parts.append("\n\n".join(g))
+            market_lines += [line.split("\n")[0] for line in g[1:-1]]
         else:
             parts.append(title + "\nСегодня таких монет нет.")
     except Exception as e:
@@ -302,6 +436,11 @@ def build_message():
         line = f"😨 Индекс страха и жадности: {cur['value']} ({cur['value_classification']})"
         if prev:
             line += f", вчера {prev['value']}"
+        v = int(cur["value"])
+        if v >= 75:
+            line += "\n   Крайняя жадность: весь рынок перегрет, резкие откаты в такие периоды случаются чаще."
+        elif v <= 25:
+            line += "\n   Крайний страх: рынок в панике."
         parts.append(line)
         market_lines.append(line)
     except Exception as e:

@@ -306,14 +306,14 @@ class Bybit:
     """Публичные данные Bybit (без ключа). Любая ошибка — просто пропускаем блок."""
 
     def __init__(self):
-        self.linear, self.spot = {}, set()
+        self.linear, self.spot = {}, {}
         try:
             for t in get_json(f"{BYBIT}/v5/market/tickers?category=linear")["result"]["list"]:
                 self.linear[t["symbol"]] = t
         except Exception as e:
             print(f"[bybit] фьючерсы: {e}", file=sys.stderr)
         try:
-            self.spot = {t["symbol"] for t in get_json(f"{BYBIT}/v5/market/tickers?category=spot")["result"]["list"]}
+            self.spot = {t["symbol"]: t for t in get_json(f"{BYBIT}/v5/market/tickers?category=spot")["result"]["list"]}
         except Exception as e:
             print(f"[bybit] спот: {e}", file=sys.stderr)
 
@@ -398,6 +398,173 @@ def bybit_listings(days=3, limit=20):
 def mentioned_in(sym, announcements):
     pat = re.compile(rf"(?<![A-Z0-9]){re.escape(sym.upper())}(?![A-Z0-9])")
     return [a for a in announcements if pat.search(a["title"].upper())]
+
+
+# ---------- тревоги: сильный перегрев + начало отката (проверка каждые 15 минут) ----------
+
+ALERT_PREFILTER = float(os.getenv("ALERT_PREFILTER", "30"))     # рост за 24ч, % — кого вообще проверять
+ALERT_MIN_SCORE = int(os.getenv("ALERT_MIN_SCORE", "4"))        # минимум признаков перегрева из 5
+ALERT_OFF_HIGH = float(os.getenv("ALERT_OFF_HIGH", "10"))       # откат от максимума суток, %
+ALERT_DROP_1H = float(os.getenv("ALERT_DROP_1H", "5"))          # падение за последний час, %
+ALERT_REPEAT_HOURS = int(os.getenv("ALERT_REPEAT_HOURS", "12"))  # не чаще раза в N часов на монету
+STABLES = {"USDT", "USDC", "DAI", "FDUSD", "TUSD", "USDE", "PYUSD", "USDS", "USD1", "RLUSD"}
+
+
+def storage():
+    """Хранилище Render Key Value (Redis) — чтобы помнить, о каких монетах уже писали."""
+    url = os.getenv("REDIS_URL")
+    if not url:
+        return None
+    try:
+        import redis
+        r = redis.from_url(url, socket_timeout=5)
+        r.ping()
+        return r
+    except Exception as e:
+        print(f"[storage] {e}", file=sys.stderr)
+        return None
+
+
+def base_symbol(sym):
+    if not sym.endswith("USDT"):
+        return None
+    base = sym[:-4]
+    for prefix in ("1000000", "10000", "1000"):
+        if base.startswith(prefix) and len(base) > len(prefix):
+            base = base[len(prefix):]
+            break
+    if base in STABLES or re.search(r"\d[LS]$", base):  # стейблы и токены с плечом вроде BTC3L
+        return None
+    return base
+
+
+def bybit_klines(category, symbol, interval, limit):
+    rows = get_json(f"{BYBIT}/v5/market/kline?category={category}&symbol={symbol}"
+                    f"&interval={interval}&limit={limit}")["result"]["list"]
+    return [float(r[4]) for r in reversed(rows)]  # цены закрытия, от старых к новым
+
+
+def coingecko_by_symbols(symbols):
+    """Капитализация и объём по тикерам (один запрос). При одинаковых тикерах берём монету с большим объёмом."""
+    if not symbols:
+        return {}
+    url = ("https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&per_page=250"
+           "&symbols=" + ",".join(s.lower() for s in symbols))
+    out = {}
+    try:
+        for c in get_json(url):
+            k = c["symbol"].upper()
+            if k not in out or (c.get("total_volume") or 0) > (out[k].get("total_volume") or 0):
+                out[k] = c
+    except Exception as e:
+        print(f"[alerts] coingecko: {e}", file=sys.stderr)
+    return out
+
+
+def find_alerts(bybit):
+    """Монеты Bybit с сильным перегревом, у которых импульс начал ломаться."""
+    rows = {}
+    for cat, tickers in (("linear", bybit.linear), ("spot", bybit.spot)):
+        for sym, t in tickers.items():
+            base = base_symbol(sym)
+            if not base:
+                continue
+            try:
+                d24 = float(t.get("price24hPcnt") or 0) * 100
+            except ValueError:
+                continue
+            if d24 >= ALERT_PREFILTER and (base not in rows or cat == "linear"):
+                rows[base] = {"cat": cat, "sym": sym, "t": t, "d24": d24}
+    if not rows:
+        return []
+
+    cg = coingecko_by_symbols(list(rows))
+    alerts = []
+    for base, r in rows.items():
+        t = r["t"]
+        try:
+            price = float(t["lastPrice"])
+            high = float(t.get("highPrice24h") or 0)
+            daily = bybit_klines(r["cat"], r["sym"], "D", 31)
+            five = bybit_klines(r["cat"], r["sym"], "5", 13)
+        except Exception as e:
+            print(f"[alerts] {r['sym']}: {e}", file=sys.stderr)
+            continue
+        off_high = (price / high - 1) * 100 if high else 0
+        ch1h = (price / five[0] - 1) * 100 if len(five) >= 13 and five[0] else 0
+        d7 = (price / daily[-8] - 1) * 100 if len(daily) >= 8 and daily[-8] else None
+        r_ = rsi(daily)
+        sma7 = sum(daily[-7:]) / 7 if len(daily) >= 7 else None
+        gap7 = (price / sma7 - 1) * 100 if sma7 else None
+        c = cg.get(base, {})
+        cap, vol = c.get("market_cap") or 0, c.get("total_volume") or 0
+        checks = [
+            ("рост", r["d24"] >= HOT_GAIN_24H or (d7 or 0) >= HOT_GAIN_7D),
+            ("RSI", r_ is not None and r_ >= HOT_RSI),
+            ("отрыв от средней", gap7 is not None and gap7 >= HOT_GAP7),
+            ("объём", cap > 0 and vol / cap * 100 >= HOT_VOL_CAP),
+            ("малая кап.", 0 < cap <= HOT_SMALL_CAP),
+        ]
+        score = sum(ok for _, ok in checks)
+        turning = off_high <= -ALERT_OFF_HIGH or ch1h <= -ALERT_DROP_1H
+        if score >= ALERT_MIN_SCORE and turning:
+            alerts.append({"base": base, "price": price, "d24": r["d24"], "d7": d7, "rsi": r_, "gap7": gap7,
+                           "off_high": off_high, "ch1h": ch1h, "cap": cap, "vol": vol,
+                           "score": score, "checks": checks})
+    alerts.sort(key=lambda a: (a["score"], a["d24"]), reverse=True)
+    return alerts
+
+
+def format_alert(a, bybit):
+    d = [f"+{a['d24']:.0f}% за сутки"]
+    if a["d7"] is not None:
+        d.append(f"{fmt_pct(a['d7'])} за 7д")
+    d.append(rsi_note(a["rsi"]))
+    if a["gap7"] is not None:
+        d.append(f"выше средней за 7д на {a['gap7']:.0f}%")
+    if a["cap"]:
+        d.append(f"кап. {fmt_usd(a['cap'])}, объём {a['vol'] / a['cap'] * 100:.0f}% от кап.")
+    turn = []
+    if a["off_high"] <= -ALERT_OFF_HIGH:
+        turn.append(f"откат {abs(a['off_high']):.0f}% от максимума суток")
+    if a["ch1h"] <= -ALERT_DROP_1H:
+        turn.append(f"{fmt_pct(a['ch1h'])} за последний час")
+    marks = " ".join(("✅ " if ok else "▫️ ") + n for n, ok in a["checks"])
+    lines = [
+        f"🚨 {a['base']} — {heat_label(a['score'])} ({a['score']} из 5), импульс начал ломаться",
+        f"Цена {fmt_usd(a['price'])} · " + " · ".join(d),
+        "Разворот: " + ", ".join(turn),
+        marks,
+    ]
+    bl = bybit.describe(a["base"])
+    if bl:
+        lines.append(bl)
+    lines.append("Это не прогноз: после отката памп иногда продолжается. Решение за вами.")
+    return "\n".join(lines)
+
+
+def run_alerts(dry=False):
+    store = storage()
+    if store is None and not dry:
+        print("[alerts] нет хранилища (REDIS_URL) — тревоги выключены, чтобы не было повторов.")
+        return 0
+    bybit = Bybit()
+    if not bybit.ok:
+        print("[alerts] Bybit недоступен.")
+        return 0
+    sent = 0
+    for a in find_alerts(bybit):
+        text = format_alert(a, bybit)
+        if dry:
+            print(text + "\n")
+            continue
+        key = f"alert:{a['base']}"
+        if not store.set(key, "1", nx=True, ex=ALERT_REPEAT_HOURS * 3600):
+            continue  # уже писали об этой монете недавно
+        send(text)
+        sent += 1
+    print(f"[alerts] отправлено тревог: {sent}")
+    return sent
 
 
 # ---------- пересказ новостей через Claude (необязательно) ----------
@@ -659,19 +826,37 @@ def send(text):
 
 
 def should_run():
+    """Сводка — в первые 15 минут часов из SEND_HOURS (задача запускается каждые 15 минут)."""
     if os.getenv("FORCE_RUN") == "1":
         return True
     hours = {int(h) for h in os.getenv("SEND_HOURS", "15,18").split(",") if h.strip()}
-    return datetime.now(TZ).hour in hours
+    now = datetime.now(TZ)
+    return now.hour in hours and now.minute < 15
 
 
 if __name__ == "__main__":
     if "--dry-run" in sys.argv:
         print(build_message())
-    elif should_run():
-        if not os.getenv("TELEGRAM_BOT_TOKEN", "").strip():
-            sys.exit("Не задан TELEGRAM_BOT_TOKEN: добавьте токен бота в Render → Environment.")
-        send(build_message())
-        print("Отправлено.")
+        sys.exit()
+    if "--alerts-dry" in sys.argv:
+        run_alerts(dry=True)
+        sys.exit()
+    if not os.getenv("TELEGRAM_BOT_TOKEN", "").strip():
+        sys.exit("Не задан TELEGRAM_BOT_TOKEN: добавьте токен бота в Render → Environment.")
+
+    if os.getenv("ALERTS", "1") != "0":
+        try:
+            run_alerts()
+        except Exception as e:
+            print(f"[alerts] ошибка: {e}", file=sys.stderr)
+
+    if should_run():
+        store = storage()
+        slot = f"summary:{datetime.now(TZ):%Y-%m-%d-%H}"
+        if store is not None and os.getenv("FORCE_RUN") != "1" and not store.set(slot, "1", nx=True, ex=6 * 3600):
+            print("Сводка за этот час уже отправлена.")
+        else:
+            send(build_message())
+            print("Сводка отправлена.")
     else:
-        print(f"Сейчас {datetime.now(TZ):%H:%M} по {TZ.key} — не время отправки, выхожу.")
+        print(f"Сейчас {datetime.now(TZ):%H:%M} по {TZ.key} — не время сводки.")

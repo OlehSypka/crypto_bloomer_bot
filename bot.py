@@ -592,10 +592,39 @@ def format_alert(a, bybit):
 
     if bybit.perp_symbol(a["base"]):
         sec.append(trade_plan(a["price"]))
-    sec.append("ℹ️ Это не прогноз: после отката памп иногда продолжается. Решение за вами.")
-    if os.getenv("GLOSSARY", "1") != "0":
-        sec.append(ALERT_GLOSSARY)
+    sec.append("🧾 Итог простыми словами\n" + verdict(a, bybit))
     return "\n\n".join(sec)
+
+
+def verdict(a, bybit):
+    """Короткий вывод по монете вместо расшифровки всех терминов."""
+    out = []
+    lvl = {5: "сильно", 4: "сильно", 3: "заметно", 2: "слабо"}.get(a["score"])
+    out.append(f"Монета {lvl} перегрета ({a['score']} из 5 признаков)." if lvl
+               else f"Перегрева почти нет ({a['score']} из 5 признаков).")
+    turning = a["off_high"] <= -ALERT_OFF_HIGH or a["ch1h"] <= -ALERT_DROP_1H
+    out.append("Цена уже начала откатывать от вершины." if turning
+               else "Отката пока нет — рост может продолжиться.")
+    if a.get("long_signal") or (a.get("long_text") or "").startswith("⚠️"):
+        out.append("Лонгистов сейчас столько же, сколько бывало у неё перед прошлыми падениями.")
+    perp = bybit.perp_symbol(a["base"])
+    try:
+        fr = float(bybit.linear[perp].get("fundingRate") or 0) * 100 if perp else 0
+    except (TypeError, ValueError, KeyError):
+        fr = 0
+    if fr >= 0.05:
+        out.append("Почти все стоят в лонг с плечом — при развороте их начнёт выбивать, и падение может ускориться.")
+    elif fr <= -0.05:
+        out.append("Почти все стоят в шорт — возможен резкий скачок вверх (шорт-сквиз).")
+    hot = a["score"] >= ALERT_MIN_SCORE or a.get("long_signal")
+    if hot and turning:
+        out.append("➡️ Риск отката вниз повышенный.")
+    elif hot:
+        out.append("➡️ Монета горячая, но разворот ещё не начался — шорт сейчас рискован.")
+    else:
+        out.append("➡️ Явного сигнала на разворот нет.")
+    out.append("Это не прогноз, решение за вами.")
+    return "\n".join(out)
 
 
 def trade_plan(entry):

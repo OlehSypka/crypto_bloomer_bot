@@ -1,5 +1,5 @@
 """
-Крипто-сводка в Telegram: BTC, ETH, золото, серебро, перегретые монеты, индекс страха и жадности,
+Крипто-сводка в Telegram: BTC, ETH, золото, серебро, SOXL, перегретые монеты, индекс страха и жадности,
 новости за последние 24 часа. Запускается по расписанию (cron на Render) и
 отправляет сообщение в 15:00 и 18:00 по Будапешту.
 
@@ -39,6 +39,7 @@ NEWS_FEEDS = [
     ("Decrypt", "https://decrypt.co/feed"),
     ("The Block", "https://www.theblock.co/rss.xml"),
     ("Yahoo Finance: золото", "https://feeds.finance.yahoo.com/rss/2.0/headline?s=GC=F&region=US&lang=en-US"),
+    ("Yahoo Finance: SOXL", "https://feeds.finance.yahoo.com/rss/2.0/headline?s=SOXL&region=US&lang=en-US"),
 ]
 
 
@@ -731,6 +732,7 @@ RSI (0–100) — насколько резко цена шла вверх ил�
 Индекс страха и жадности (0–100) — «температура» всего рынка: 0–25 крайний страх (паника), 75–100 крайняя жадность (эйфория).
 Доля BTC — какая часть всех денег в крипте приходится на биткоин.
 Золото и серебро — цена фьючерсов за тройскую унцию (биржа COMEX); «день» — изменение к прошлому закрытию.
+SOXL — не крипта: биржевой фонд на акции производителей чипов с плечом x3 (американская биржа, открыта с 15:30 до 22:00 по Берлину).
 
 Это сводка фактов, а не инвестиционный совет."""
 
@@ -984,6 +986,15 @@ def build_message(asia=False):
         except Exception as e:
             print(f"[metals] {sym}: {e}", file=sys.stderr)
             metals.append(f"{label}\nКотировка сейчас недоступна.")
+    try:
+        q = soxl_quote("SOXL")
+        state = {"REGULAR": "биржа открыта", "PRE": "премаркет", "POST": "постмаркет"}.get(
+            q["state"], "биржа закрыта, цена последнего закрытия")
+        metals.append(f"📈 SOXL — фонд на акции производителей чипов с плечом x3 (не крипта)\n"
+                      f"📈 Цена {fmt_usd(q['price'])} · день {fmt_pct(q['d1'])} · 7д {fmt_pct(q['d7'])} · {state}")
+    except Exception as e:
+        print(f"[soxl] {e}", file=sys.stderr)
+        metals.append("📈 SOXL\nКотировка сейчас недоступна.")
     metals_part = SEP + "\n" + f"\n\n{SEP}\n".join(metals)
     # золото и серебро — сразу после BTC и ETH, вместе с основными активами
     main_idx = next((i for i, p_ in enumerate(parts) if p_.startswith(SEP + "\n🪙")), None)

@@ -1,5 +1,5 @@
 """
-Крипто-сводка в Telegram: BTC, ETH, SOXL, лидеры роста, индекс страха и жадности,
+Крипто-сводка в Telegram: BTC, ETH, золото, серебро, перегретые монеты, индекс страха и жадности,
 новости за последние 24 часа. Запускается по расписанию (cron на Render) и
 отправляет сообщение в 15:00 и 18:00 по Будапешту.
 
@@ -38,7 +38,7 @@ NEWS_FEEDS = [
     ("Cointelegraph", "https://cointelegraph.com/rss"),
     ("Decrypt", "https://decrypt.co/feed"),
     ("The Block", "https://www.theblock.co/rss.xml"),
-    ("Yahoo Finance: SOXL", "https://feeds.finance.yahoo.com/rss/2.0/headline?s=SOXL&region=US&lang=en-US"),
+    ("Yahoo Finance: золото", "https://feeds.finance.yahoo.com/rss/2.0/headline?s=GC=F&region=US&lang=en-US"),
 ]
 
 
@@ -248,8 +248,8 @@ def fear_greed():
     return d[0], (d[1] if len(d) > 1 else None)
 
 
-def soxl_quote():
-    url = "https://query1.finance.yahoo.com/v8/finance/chart/SOXL?range=7d&interval=1d"
+def soxl_quote(symbol="SOXL"):
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(symbol)}?range=7d&interval=1d"
     res = get_json(url)["chart"]["result"][0]
     meta = res["meta"]
     closes = [c for c in res["indicators"]["quote"][0]["close"] if c is not None]
@@ -660,11 +660,12 @@ def run_scan(n=3, prefilter=15.0):
     bybit = Bybit()
     if not bybit.ok:
         return 0
-    found = find_alerts(bybit, scan=True, prefilter=prefilter)[:n]
+    found = [a for a in find_alerts(bybit, scan=True, prefilter=prefilter)
+             if a["score"] >= SUMMARY_MIN_SCORE or a["long_signal"]][:n]
     if not found:
-        send(f"🔎 Сейчас на Bybit нет монет с ростом от +{prefilter:g}% за сутки — смотреть не на что.")
+        print("[scan] перегретых монет нет — подборку не отправляю")
         return 0
-    send(f"🔎 Подборка прямо сейчас: {len(found)} монеты Bybit после роста, ближе всего к перегреву. "
+    send(f"🔎 Подборка прямо сейчас: перегретые монеты Bybit ({len(found)}). "
          "Это не тревога, а срез рынка на этот момент — пороги тревог они могут и не проходить.")
     for a in found:
         a["reason"] = "scan"
@@ -729,7 +730,7 @@ RSI (0–100) — насколько резко цена шла вверх ил�
 
 Индекс страха и жадности (0–100) — «температура» всего рынка: 0–25 крайний страх (паника), 75–100 крайняя жадность (эйфория).
 Доля BTC — какая часть всех денег в крипте приходится на биткоин.
-SOXL — не крипта: биржевой фонд на акции производителей чипов с плечом x3 (американская биржа).
+Золото и серебро — цена фьючерсов за тройскую унцию (биржа COMEX); «день» — изменение к прошлому закрытию.
 
 Это сводка фактов, а не инвестиционный совет."""
 
@@ -805,6 +806,7 @@ def asia_session_change():
 
 
 SEP = "━━━━━━━━━━━━━━━"
+SUMMARY_MIN_SCORE = int(os.getenv("SUMMARY_MIN_SCORE", "3"))  # слабый перегрев и ниже в сводку не попадает
 NUMS = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟"]
 
 
@@ -875,14 +877,23 @@ def build_message(asia=False):
         pumps.sort(key=lambda c: c["price_change_percentage_24h_in_currency"], reverse=True)
         pumps = pumps[:PUMP_COUNT]
 
-        title = (f"🌡 Признаки перегрева — малая капитализация, рост за 24ч от +{PUMP_MIN_GAIN:.0f}%"
-                 f" (чем больше ✅, тем горячее):")
+        title = (f"🌡 Перегретые монеты — малая капитализация, рост за 24ч от +{PUMP_MIN_GAIN:.0f}%,"
+                 f" перегрев от {SUMMARY_MIN_SCORE} из 5 или перегреты лонгами:")
+        rows = []
         if pumps:
-            rows = []
+            rows, long_texts = [], {}
             for c in pumps:
                 ind = indicators(c)
                 score, checks = heat_score(c, ind)
-                rows.append((score, c, ind, checks))
+                sym_ = c["symbol"].upper()
+                try:
+                    long_texts[sym_] = long_note(sym_)
+                except Exception as e:
+                    print(f"[long] {sym_}: {e}", file=sys.stderr)
+                    long_texts[sym_] = ""
+                # в сводку попадают только перегретые: от 3 из 5 или «перегрета лонгами»
+                if score >= SUMMARY_MIN_SCORE or long_texts[sym_].startswith("⚠️"):
+                    rows.append((score, c, ind, checks))
             rows.sort(key=lambda r: (r[0], r[1]["price_change_percentage_24h_in_currency"]), reverse=True)
 
             trending = trending_ids()
@@ -919,20 +930,18 @@ def build_message(asia=False):
                 ]
                 if (mn := momentum_note(c, trending)):
                     block.append("⚡ " + mn.strip())
-                try:
-                    if (ln := long_note(sym)):
-                        block.append(ln)
-                except Exception as e:
-                    print(f"[long] {sym}: {e}", file=sys.stderr)
+                if (ln := long_texts.get(sym)):
+                    block.append(ln)
                 block += [("🏦 " + e.strip()) if "Bybit:" in e and "📢" not in e else e.strip() for e in extra]
                 g.append("\n".join(block))
+        if rows:
             body = f"\n\n{SEP}\n".join(g[1:])
             parts.append(f"{g[0]}\n\n{SEP}\n{body}\n{SEP}\n\n"
                          "Перегрев значит, что риск отката выше обычного, но не говорит, когда и будет ли он. "
                          "Перегретая монета может ещё вырасти, прежде чем развернуться.")
             market_lines += [b.split("\n")[0] for b in g[1:]]
         else:
-            parts.append(title + "\nСегодня таких монет нет.")
+            parts.append("🌡 Перегретых монет с малой капитализацией сейчас нет.")
     except Exception as e:
         print(f"[coingecko] {e}", file=sys.stderr)
         parts.append("Крипта: данные CoinGecko сейчас недоступны.")
@@ -966,21 +975,20 @@ def build_message(asia=False):
     except Exception as e:
         print(f"[fng] {e}", file=sys.stderr)
 
-    # SOXL
-    try:
-        q = soxl_quote()
-        state = {"REGULAR": "биржа открыта", "PRE": "премаркет", "POST": "постмаркет"}.get(
-            q["state"], "биржа закрыта, цена последнего закрытия"
-        )
-        line = (
-            f"📈 SOXL (ETF на полупроводники с плечом 3x, не крипта): {fmt_usd(q['price'])}"
-            f" | день {fmt_pct(q['d1'])} | 7д {fmt_pct(q['d7'])} | {state}"
-        )
-        parts.append(line)
-        market_lines.append(line)
-    except Exception as e:
-        print(f"[soxl] {e}", file=sys.stderr)
-        parts.append("📈 SOXL: котировка сейчас недоступна.")
+    # Золото и серебро (фьючерсы COMEX, данные Yahoo Finance)
+    metals = []
+    for sym, label in (("GC=F", "🥇 Золото"), ("SI=F", "🥈 Серебро")):
+        try:
+            q = soxl_quote(sym)
+            metals.append(f"{label}\n📈 Цена {fmt_usd(q['price'])} за унцию · день {fmt_pct(q['d1'])} · 7д {fmt_pct(q['d7'])}")
+        except Exception as e:
+            print(f"[metals] {sym}: {e}", file=sys.stderr)
+            metals.append(f"{label}\nКотировка сейчас недоступна.")
+    metals_part = SEP + "\n" + f"\n\n{SEP}\n".join(metals)
+    # золото и серебро — сразу после BTC и ETH, вместе с основными активами
+    main_idx = next((i for i, p_ in enumerate(parts) if p_.startswith(SEP + "\n🪙")), None)
+    parts.insert(main_idx + 1 if main_idx is not None else len(parts), metals_part)
+    market_lines += [m.replace("\n", " ") for m in metals]
 
     # Анонсы Bybit
     if listings:
